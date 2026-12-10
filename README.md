@@ -54,9 +54,11 @@ Le portable tourne en mode headless pour libérer la mémoire. Des baisses ponct
 - [keinebenutzer/mini_strata](https://github.com/keinebenutzer/mini_strata) : point de départ moderne, dérivé de Strata 0.2.29 (snapshot local e2999a0).
 - [Niko1221/Strata v0.2.15](https://github.com/Niko1221/Strata/tree/v0.2.15) : base historique MMQ, commit c77572806996349b49995e4f98d41b5294d36a21.
 - Branche locale du prototype historique : `experimental/pascal-iq2-mmq`.
-- Premier commit local connu : `9d75a53` — activation IQ3_XXS down et réduction des buffers d'attention. Les patches suivants ont été testés localement ; leur publication est à effectuer.
+- [Branche moteur publiée : experimental/pascal-iq2-mmq](https://github.com/nikodindon/mini-strata/tree/experimental/pascal-iq2-mmq).
+- `9d75a53` : IQ3_XXS down et Low-VRAM ; `bf48869` : retrait MTP ; `ab5247e` : budget de swaps configurable.
+- Diff contre v0.2.15 : 2 fichiers, 35 insertions, 5 suppressions. Historique amont récupéré et vérifié par git fsck --full avant publication.
 
-Ce dépôt est initialement documentaire. Le code moteur, les historiques Git et les licences amont doivent être importés depuis les arbres locaux en conservant leur provenance. Aucun GGUF ni binaire n'est distribué ici.
+La branche main contient le carnet de recherche ; la branche expérimentale contient le moteur historique patché et son historique amont. Le moteur moderne reste une référence séparée. Aucun GGUF n'est nécessaire dans Git.
 
 ## Journal de recherche
 
@@ -171,13 +173,12 @@ Les valeurs sont celles du prototype sans MTP, 20 slots. Le KV cache, activation
 
 ## Reproduction — prototype historique
 
-Les commandes ci-dessous supposent que les patches locaux ont été importés et appliqués. La base upstream seule ne dispose pas des variables expérimentales ajoutées ici.
+Les commandes ci-dessous utilisent directement notre branche publiée, qui contient les patches expérimentaux.
 
 ```bash
-git clone --branch v0.2.15 https://github.com/Niko1221/Strata.git strata-legacy-mmq
+git clone --branch experimental/pascal-iq2-mmq https://github.com/nikodindon/mini-strata.git strata-legacy-mmq
 cd strata-legacy-mmq
 
-# Appliquer les patches expérimentaux avant la compilation.
 cmake -S . -B build-sm61-mmq -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-12 \
@@ -240,7 +241,7 @@ Les deux switches Low-VRAM et No-MTP sont activés par leur présence, même si 
 - [x] Atteindre 200 t/s en pointe sur le portable.
 - [x] Faire cohabiter MMQ et cache GPU.
 - [x] Tester les budgets 8/32/128/256.
-- [ ] Importer les sources locales et préserver licences, commits et provenance.
+- [x] Publier le moteur historique patché avec son historique amont et sa provenance.
 - [ ] Comparer les logits sur séquences de tokens fixes (MMQ vs grouped/CPU et référence llama.cpp si possible). Tester plusieurs chunks, vérifier NaN/Inf, top-k et erreurs numériques.
 - [ ] Tester des prompts réels et une génération cohérente ; distinguer variations de quantification et erreurs de kernels.
 
