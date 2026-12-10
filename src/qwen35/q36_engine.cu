@@ -2480,6 +2480,8 @@ struct Engine {
 
     /// The slots to the experts the routing used most (the counts halved each time): at most max_swaps replacements
     /// over all layers, between forwards (the copies are on the engine's stream).
+    size_t rebalance_cursor = 0;
+
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
@@ -2487,8 +2489,18 @@ struct Engine {
         if (const char* v = std::getenv("STRATA_Q36_SWAP_BUDGET")) {
             max_swaps = std::max(1, std::min(4096, std::atoi(v)));
         }
+        static const bool cache_v2 =
+            std::getenv("STRATA_Q36_CACHE_V2") != nullptr;
+
+        if (hy.empty()) return;
+
         int left = max_swaps;
-        for (size_t li = 0; li < hy.size() && left > 0; ++li) {
+        const size_t start = cache_v2 ? rebalance_cursor : 0;
+
+        for (size_t offset = 0;
+             offset < hy.size() && left > 0;
+             ++offset) {
+            const size_t li = (start + offset) % hy.size();
             Hy& H = hy[li];
             const Layer& L = layer_at((int) li);
             const int S = L.n_slots;
@@ -2527,8 +2539,25 @@ struct Engine {
             }
             if (changed)
                 CK(cudaMemcpyAsync(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
-            for (double& v : H.score) v *= 0.5;
+            if (!cache_v2)
+                for (double& v : H.score) v *= 0.5;
+
+            if (cache_v2)
+                rebalance_cursor = (li + 1) % hy.size();
         }
+
+        if (cache_v2) {
+            for (size_t li = 0; li < hy.size(); ++li) {
+                const Layer& L = layer_at((int) li);
+                if (L.n_slots <= 0 || L.n_slots >= ne)
+                    continue;
+                for (double& v : hy[li].score) v *= 0.5;
+            }
+
+            if (left > 0)
+                rebalance_cursor = (start + 1) % hy.size();
+        }
+
         CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable: the upload is done before it changes
     }
 
