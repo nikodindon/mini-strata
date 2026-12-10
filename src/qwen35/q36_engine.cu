@@ -1036,7 +1036,20 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
-    m.has_mtp = g.n_mtp_layers > 0;
+    const bool skip_mtp_block =
+        std::getenv("STRATA_Q36_NO_MTP_BLOCK") != nullptr;
+
+    if (skip_mtp_block && want_mtp) {
+        err = "STRATA_Q36_NO_MTP_BLOCK requires --mtp 0";
+        return false;
+    }
+
+    m.has_mtp = g.n_mtp_layers > 0 && !skip_mtp_block;
+
+    if (skip_mtp_block && g.n_mtp_layers > 0) {
+        std::fprintf(stderr,
+            "strata-q36: Pascal low-VRAM: MTP block skipped\n");
+    }
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
