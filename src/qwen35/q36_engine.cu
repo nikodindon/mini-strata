@@ -2502,6 +2502,14 @@ struct Engine {
 
         if (hy.empty()) return;
 
+        double hysteresis = 0.0;
+
+        if (!after_prompt) {
+            if (const char* v = std::getenv("STRATA_Q36_CACHE_HYSTERESIS"))
+                hysteresis = std::max(
+                    0.0, std::min(4.0, std::atof(v)));
+        }
+
         int left = max_swaps;
         const size_t start = cache_v2 ? rebalance_cursor : 0;
 
@@ -2530,7 +2538,11 @@ struct Engine {
                 while (vi < victims.size()) {
                     const int s = victims[vi];
                     const int y = H.exp_in_slot[(size_t) s];
-                    if (H.score[(size_t) y] >= H.score[(size_t) x]) { vi = victims.size(); break; }
+                    if (H.score[(size_t) y] * (1.0 + hysteresis)
+                        >= H.score[(size_t) x]) {
+                        vi = victims.size();
+                        break;
+                    }
                     // y must not be in the top S itself
                     ++vi;
                     H.slot_of[(size_t) y] = -1;
