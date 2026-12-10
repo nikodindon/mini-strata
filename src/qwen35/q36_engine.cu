@@ -2566,6 +2566,18 @@ struct Engine {
                 rebalance_cursor = (start + 1) % hy.size();
         }
 
+        // Reduce historical routing inertia after prompt placement.
+        if (after_prompt) {
+            if (const char* v = std::getenv("STRATA_Q36_PREFILL_SCORE_SCALE")) {
+                const double scale = std::max(
+                    0.0, std::min(1.0, std::atof(v)));
+
+                for (Hy& H : hy)
+                    for (double& score : H.score)
+                        score *= scale;
+            }
+        }
+
         CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable: the upload is done before it changes
     }
 
