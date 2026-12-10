@@ -1,0 +1,17 @@
+You are an expert JavaScript and Three.js developer.
+
+Create a beautiful animated miniature Japanese landscape
+inside a single HTML file using Three.js.
+
+Requirements:
+- A small traditional Japanese temple.
+- Cherry blossom trees with animated falling petals.
+- A curved red wooden bridge over a river.
+- Mountains in the background with atmospheric fog.
+- Warm sunset lighting and soft shadows.
+- A slowly orbiting camera.
+- Procedurally generated geometry without external textures.
+- Responsive rendering and efficient animation.
+
+Organize the implementation into reusable functions.
+Return complete working code.

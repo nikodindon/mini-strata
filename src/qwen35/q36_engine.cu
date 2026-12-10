@@ -4190,6 +4190,31 @@ int strata::qwen35::run(int argc, char** argv) {
 
         std::mt19937 rng(1234);
         for (auto& t : toks) t = (int32_t) (rng() % 200000u);
+
+        if (!tokens.empty()) {
+            toks = parse_ids(tokens.c_str());
+
+            if (toks.empty()) {
+                std::fprintf(stderr,
+                    "strata-q36: empty benchmark prompt\n");
+                return 2;
+            }
+        }
+
+        if (toks.size() + (size_t) std::max(0, bench_tg)
+            > (size_t) ctx) {
+            std::fprintf(stderr,
+                "strata-q36: benchmark exceeds context size\n");
+            return 2;
+        }
+
+        for (int32_t t : toks) {
+            if (t < 0 || t >= m.g.n_vocab) return 2;
+        }
+
+        for (int32_t t : bench_forced) {
+            if (t < 0 || t >= m.g.n_vocab) return 2;
+        }
         for (int rep = 0; rep < 3; ++rep) {
             E.reset();
             const auto t0 = Clock::now();
