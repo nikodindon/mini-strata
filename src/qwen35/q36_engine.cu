@@ -4169,6 +4169,15 @@ int strata::qwen35::run(int argc, char** argv) {
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
+        const auto bench_forced = parse_ids(force.c_str());
+
+        if (!bench_forced.empty() &&
+            bench_forced.size() != (size_t) bench_tg) {
+            std::fprintf(stderr,
+                "strata-q36: benchmark --force requires exactly --bench-tg tokens\n");
+            return 2;
+        }
+
         std::mt19937 rng(1234);
         for (auto& t : toks) t = (int32_t) (rng() % 200000u);
         for (int rep = 0; rep < 3; ++rep) {
@@ -4180,7 +4189,8 @@ int strata::qwen35::run(int argc, char** argv) {
             const auto t1 = Clock::now();
             int nx = E.greedy();
             for (int i = 0; i < bench_tg; ++i) {
-                const int32_t one = nx;
+                const int32_t one = bench_forced.empty()
+                    ? nx : bench_forced[(size_t) i];
                 E.process(&one, 1, [](int64_t) {});
                 nx = E.greedy();
             }
