@@ -1,277 +1,224 @@
-# Mini-Strata — Low-VRAM inference lab
+# Mini-Strata
 
-**Faire tourner un MoE de 35 milliards de paramètres sur une carte graphique de 4 Gio, sans streaming des experts depuis le SSD.**
+**De grands modèles sur de petites cartes graphiques.**  
+Un laboratoire d'inférence MoE spécialisé pour les GPU de 4 à 8 Gio, les anciennes architectures CUDA et les longues sessions d'agents de programmation.
 
-![Status](https://img.shields.io/badge/status-experimental-orange)
-![CUDA](https://img.shields.io/badge/CUDA-12.0-76B900)
+![Status](https://img.shields.io/badge/status-research%20prototype-orange)
+![CUDA](https://img.shields.io/badge/CUDA-sm__61%20%7C%20sm__75-76B900)
 ![VRAM](https://img.shields.io/badge/VRAM-4%20GiB-blue)
-![GPU](https://img.shields.io/badge/tested-GTX%201050%20Mobile-green)
+![Models](https://img.shields.io/badge/models-Qwen3.6%20%7C%20Ornith-purple)
+![Roadmap](https://img.shields.io/badge/roadmap-Qwen4%20%7C%20256K-lightgrey)
 
-> Carnet de recherche et prototype expérimental, démarré en décembre 2026. Les benchmarks synthétiques fonctionnent ; la parité numérique et la qualité des générations restent à vérifier. Ce dépôt documente une expérience indépendante, et non une version officielle de Strata.
+> **État du projet — 10 décembre 2026.** Prototype expérimental basé sur Strata et ggml. Qwen3.6 et Ornith démarrent et passent les benchmarks synthétiques sur Pascal et Turing. Qwen4, les trois modes mémoire unifiés et le contexte 256K sont des objectifs de développement, pas des fonctionnalités livrées. La validation numérique reste un jalon bloquant.
 
-## Résultats au 10 décembre 2026
+[Architecture](#architecture) · [Résultats](#résultats) · [Modes mémoire](#trois-modes-mémoire) · [Long contexte](#adaptive-context-engine) · [Roadmap](docs/ROADMAP.md) · [Reproduction](#reproduction) · [Journal historique](docs/RESEARCH-LOG.md)
 
-| Indicateur | Mesure |
-|---|---:|
-| Meilleur prefill MMQ (PP1024, chunk 1024, sans cache) | **202,0 tokens/s** |
-| Moyenne des trois passes correspondantes | **198,2 tokens/s** |
-| Prefill avec cache de 20 experts/couche, chunk 512, budget 256 (PP512) | 158,5 tokens/s en moyenne |
-| Decode correspondant (TG256) | **14,5 tokens/s en moyenne**, 15,5 en pointe |
-| Part GPU des entrées hybrides, budget 256 | **45,3 %** |
-| Staging MMQ sans MTP | 0,59 Gio (contre 1,59 Gio) |
-| Experts en RAM épinglée, sans MTP | 9,27 Gio |
-| Cache GPU à 20 slots/couche | 0,72 Gio |
-| Streaming des experts depuis le SSD | Aucun dans les essais réussis |
+## Vision
 
-Les records de prefill et de decode ne sont pas nécessairement obtenus avec la même configuration. Les vitesses ci-dessus ne constituent pas une mesure de qualité du modèle.
+Mini-Strata explore une question : comment utiliser les meilleurs modèles locaux accessibles sur du matériel modeste, sans devoir acheter une carte graphique haut de gamme ni réduire systématiquement la qualité des quantifications ?
 
-## Philosophie
+Notre priorité est l'usage réel avec des agents tels qu'OpenCode : génération soutenue, prefill rapide, outils, réutilisation des préfixes et contexte étendu. Nous ne cherchons pas à remplacer l'écosystème généraliste de llama.cpp, mais à expérimenter des stratégies spécialisées pour les MoE à faible nombre de paramètres actifs.
 
-Les petites cartes graphiques ne sont pas condamnées à n'exécuter que de petits modèles. Un MoE exploite une fraction de ses paramètres à chaque token : nous cherchons à tirer parti de la RAM système, du calcul CPU et des kernels GPU adaptés à chaque phase.
+Principes :
+- Exploiter conjointement GPU, CPU et RAM ; ne recourir au SSD que si le mode choisi le demande.
+- Séparer les stratégies de prefill et de decode.
+- Préserver les poids quantifiés ; ne pas confondre débit et qualité.
+- Adapter cache experts et KV au budget réel, plutôt que réserver toute la VRAM au démarrage.
+- Mesurer sur les machines existantes, publier les limites et conserver la provenance du code.
 
-- Tous les experts résident en RAM ; le GGUF reste mappé et le disque sert au stockage et au chargement initial, pas à alimenter chaque inférence.
-- Les poids denses et un cache d'experts chauds résident sur le GPU.
-- Le prefill utilise les kernels MMQ INT8 historiques, avec transferts RAM → VRAM par couche et double buffering.
-- Le decode utilise un chemin hybride : experts résidents calculés sur GPU, autres sur CPU.
-- Pas de changement matériel ni de SSD rapide imposé pour les tests actuels. On optimise pour les machines disponibles, avec leurs limites thermiques normales.
+## Résultats
 
-## Machines de test
+| Machine et modèle | PP moyen (pic) | TG moyen (pic) | Configuration |
+|---|---:|---:|---|
+| Nitro / Qwen3.6 UD-IQ2_XXS | **198,2 (202,0)** | 11,23 | PP1024/TG128, chunk1024, cache 0 |
+| Nitro / même GGUF | 158,53 | **14,50 (15,5)** | PP512/TG256, chunk512, 20 slots, swaps256 |
+| Desktop / Ornith IQ3_XXS | 77,73 | 19,23 | PP1024/TG128, chunk512, cache 0 |
+| Desktop / Ornith IQ3_XXS | 77,77 | 23,13 (23,4) | PP1024/TG128, chunk512, 15 slots, swaps256 |
+| Desktop / Ornith IQ3_XXS | **97,2** | **25,0 (26,3)** | PP1024/TG512, chunk1024, 10 slots, swaps256 |
 
-| | Portable — testé | Desktop — à tester |
+Vitesses en tokens/s, moyennes de trois passes, contexte alloué 2048 pour ces lignes, MTP retiré. Aucun streaming SSD des experts pendant les essais réussis. Les deux machines n'utilisent pas le même GGUF : les chiffres ne constituent pas une comparaison architecturale contrôlée. Les benchmarks ne valident pas encore la qualité.
+
+### Ce que nous avons appris
+
+- Sur Pascal, le retour au MMQ historique a permis d'atteindre 202 t/s en pointe, avec 4 Gio de VRAM.
+- Retirer le bloc MTP inutilisé réduit le staging de 1,59 à 0,59 Gio et l'arène experts de 10,06 à 9,27 Gio.
+- Sur Nitro, porter le plafond de swaps de 8 à 256 (même PP512/TG256 et 20 slots) augmente la part GPU de 8,1 à 45,3 % et le decode moyen de 11,67 à 14,50 t/s.
+- Ornith nécessite une déquantification de certaines projections SSM vers FP32 ; le patch ggml testé localement permet le chargement de 753 tenseurs et 60 conversions IQ3_XXS, sans réécrire le GGUF.
+- Sur desktop, Ornith consomme 1,29 Gio de poids GPU, 11,48 Gio d'experts épinglés et 0,57 Gio de staging. Les 10 slots représentent 0,45 Gio et 24,3 % des entrées hybrides GPU en TG512.
+- Le prefill Turing reste en retrait. PCIe 3.0 x16, pics RX 13 819 Mo/s, DDR4-2666 sur deux canaux : pas de bridage évident. Hypothèse à vérifier : dispatch MMQ et tuiles MMA/DP4A sur TU116, indépendamment de la différence IQ2/IQ3.
+
+Les anciens résultats llama.cpp du desktop (souvenir utilisateur : 100–130 PP, 20–25 TG) servent de repère, pas de benchmark contrôlé. La validation utilisera le même GGUF, commit, contexte et protocole.
+
+## Machines de référence
+
+| | Nitro AN515-52 | Desktop |
 |---|---|---|
-| Machine | Acer Nitro AN515-52 | Serveur/desktop |
-| CPU | Intel Core i5-8300H, 4C/8T | AMD Ryzen 5 1600 AF, 6C/12T |
-| GPU | GTX 1050 Mobile, Pascal sm_61 | GTX 1650 Super, Turing sm_75 |
+| GPU | GTX 1050 Mobile / Pascal sm_61 | GTX 1650 Super / Turing sm_75 |
 | VRAM | 4 Gio | 4 Gio |
-| RAM | 16 Go (environ 15,5 Gio utilisables) | 32 Go |
-| OS | Linux Mint 22.3 | Linux |
-| CUDA | Toolkit 12.0, pilote 580.178.04 | À relever |
+| CPU | i5-8300H, 4C/8T | Ryzen 5 1600 AF, 6C/12T |
+| RAM | 16 Go (~15,5 Gio utilisables) | 32 Go (~31 Gio utilisables), 4×8 DDR4-2666 |
+| Carte mère | Portable Acer | ASUS PRIME B450M-A |
+| CUDA | Toolkit 12.0, pilote 580.178.04 | Toolkit 12.8.93, pilote 615.71.09 |
+| Compilation | g++-12, Linux Mint 22.3 | g++-13, CMake 3.28.3, Ninja 1.13.1 |
+| Stockage | MX500 SATA pour modèles, NVMe ext4 pour sources | Partitions NTFS, build déporté hors racine saturée |
+| Usage | Headless pour libérer RAM | Xorg maintenu, llama-server arrêté pendant tests |
 
-Le portable tourne en mode headless pour libérer la mémoire. Des baisses ponctuelles d'environ 1 GHz sur les cœurs CPU ont été observées ; elles sont conservées comme caractéristique du matériel, sans chercher à modifier son refroidissement davantage. Les mesures de chaque passe sont conservées pour éviter de masquer cette variabilité.
+Le portable présente des variations thermiques et de fréquence ; nous les documentons sans chercher à modifier davantage le refroidissement. Le desktop a compilé avec succès sur NTFS ; surveiller l'espace libre et déporter TMPDIR sur la partition de travail.
 
-## Origines et branches de recherche
+## Architecture
 
-- [keinebenutzer/mini_strata](https://github.com/keinebenutzer/mini_strata) : point de départ moderne, dérivé de Strata 0.2.29 (snapshot local e2999a0).
-- [Niko1221/Strata v0.2.15](https://github.com/Niko1221/Strata/tree/v0.2.15) : base historique MMQ, commit c77572806996349b49995e4f98d41b5294d36a21.
-- Branche locale du prototype historique : `experimental/pascal-iq2-mmq`.
-- [Branche moteur publiée : experimental/pascal-iq2-mmq](https://github.com/nikodindon/mini-strata/tree/experimental/pascal-iq2-mmq).
-- `9d75a53` : IQ3_XXS down et Low-VRAM ; `bf48869` : retrait MTP ; `ab5247e` : budget de swaps configurable.
-- Diff contre v0.2.15 : 2 fichiers, 35 insertions, 5 suppressions. Historique amont récupéré et vérifié par git fsck --full avant publication.
-
-La branche main contient le carnet de recherche ; la branche expérimentale contient le moteur historique patché et son historique amont. Le moteur moderne reste une référence séparée. Aucun GGUF n'est nécessaire dans Git.
-
-## Journal de recherche
-
-### 1 — Faire fonctionner mini_strata moderne sur Pascal
-
-Compilation CUDA sm_61 avec CUDA 12.0, g++-12, STRATA_EXPERIMENTAL_SM60 et STRATA_NATIVE_EXPERTS. Vérification des cubins par cuobjdump. Correction d'un pourcentage non échappé dans le printf de l'aide du moteur générique (3% → 3%%). Construction ciblée de strata et strata-q36 pour éviter un problème indépendant de test oracle ggml.h.
-
-Le modèle choisi est Qwen3.6-35B-A3B-MTP en UD-IQ2_XXS (Unsloth). Les trois tenseurs d'experts MTP du GGUF sont convertis en Q8_0 par terminal/tools/build_mq8.py pour satisfaire le moteur ; cette conversion ne restaure pas la précision initiale. Le reste du modèle ne change pas.
-
-| Fichier | Taille |
-|---|---:|
-| GGUF original | 11 819 399 456 octets |
-| GGUF mq8 | 12 383 533 344 octets |
-
-SHA256 original vérifié : `627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`.
-
-Le premier chargement avec environnement graphique échoue par OOM RAM. Après arrêt de l'affichage, des conteneurs et de services résidents, environ 14 Gio sont disponibles : les 10,06 Gio d'experts tiennent dans l'arène RAM épinglée.
-
-### 2 — Exploration du moteur moderne
-
-Les premiers essais donnent environ 22,5 t/s en PP32 et 11,9 t/s en TG16 sans cache. Un cache demandé de 1,4 Gio (réel 1,10 Gio, 28 slots) monte à 52,8 t/s en PP32 et 22,2 t/s en TG16. Ces prompts très courts ne sont pas comparables aux tests ultérieurs.
-
-Avec PP512/TG128, contexte 2048 et KV q4_0, chunk 128, cache réel 1,06 Gio : 72,2 t/s prefill et 17,9 t/s decode en moyenne. Chunk 512 : 76,9 / 17,7 t/s. Un essai avec 32K de capacité de contexte réussit (PP2048/TG256 : 49,8 / 13,2 t/s) ; cela valide l'allocation de 32K, pas une inférence à contexte entièrement rempli.
-
-Essais également menés : Q8 packed, Q8 SM60, MTP2, retrait MTP, chunk 128/256/512, 2/3/4/6/8 workers CPU, slots forcés. Quatre workers donnent le meilleur résultat dans la série contrôlée sur le portable. Les variantes Q8 SM60 et MTP2 n'ont pas montré de gain dans les essais concernés.
-
-### 3 — Pourquoi le prefill moderne reste limité
-
-Le moteur moderne choisit les kernels native grouped : aucun staging de prompt MMQ. Les experts gate/up du GGUF sont IQ2_XXS (et IQ2_S sur une couche), les down IQ3_XXS (37 couches) ou IQ4_XS (3 couches). Les types down 18 et 23 ne sont pas pris en charge par le chemin native INT8 étudié. Ajouter simplement les types à une whitelist ne suffirait pas : il manque des implémentations adaptées.
-
-Les sources et le build Ninja montrent mmq_absent.cpp, avec built() retournant false. La voie MMQ llama.cpp historique a été retirée à partir de Strata 0.2.16 d'après la documentation du projet. D'où l'expérience avec v0.2.15, qui conserve les kernels MMQ et permet leur compilation Pascal.
-
-### 4 — Réactiver le MMQ historique
-
-Le build v0.2.15 avec STRATA_MMQ=ON et architecture 61 réussit. Les cubins sm_61 et les instructions IDP.4A.S8.S8 (DP4A) sont présents dans libstrata_mmq.a.
-
-Le moteur refuse d'abord le GGUF : IQ3_XXS down n'est pas activé dans STRATA_D_FMTS. Le patch ajoute X(18) aux deux variantes de cette macro ; Fmt<18> existe déjà. Recompilation réussie, puis sélection effective annoncée : prompt experts on MMQ (int8).
-
-### 5 — Faire tenir le MMQ dans 4 Gio
-
-Même avec zéro slot, le moteur réclame 1634 Mio de buffers hybrides pour seulement 1361 Mio libres. Le staging est dimensionné sur deux exemplaires de la plus grosse couche, ici le MTP Q8_0 (816 Mio par couche).
-
-Les buffers d'attention originaux utilisent 64 Mio d'éléments FP32 + FP16, soit 384 Mio. Nous réutilisons shrink_att() : 16 Mio d'éléments (96 Mio) reste trop juste ; 2 Mio d'éléments (12 Mio) débloque le premier benchmark. Deux soustractions size_t susceptibles de déborder sous 16 Mio d'éléments sont protégées.
-
-Le seuil hybride est ramené à 8 lignes : les chunks de plus de 8 lignes peuvent emprunter le chemin MMQ plutôt que CPU/cache. Le premier benchmark PP256/TG64 passe avec code 0.
-
-| Chunk | Prefill moyen | Decode moyen | Cache |
-|---:|---:|---:|---:|
-| 32 | 39,0 | 14,60 | 0 |
-| 64 | 74,93 | 14,43 | 0 |
-| 128 | 107,33 | 13,53 | 0 |
-| 256 | OOM | — | 0 |
-
-### 6 — Supprimer le bloc MTP inutilisé
-
-Le chargeur historique conserve le MTP même avec --mtp 0. Un patch optionnel inspiré du moteur moderne permet de ne pas charger le bloc du tout (m.has_mtp=false), avec refus si des drafts MTP sont demandés.
-
-Résultats : staging 1,59 → 0,59 Gio, experts RAM 10,06 → 9,27 Gio, poids GPU 1,68 → 1,65 Gio. Le double buffering est conservé.
-
-| Chunk | PP1024, trois passes | PP moyen | TG128, trois passes | TG moyen |
-|---:|---|---:|---|---:|
-| 128 | 105,6 / 105,5 / 105,1 | 105,4 | 13,0 / 12,2 / 12,0 | 12,40 |
-| 256 | 137,1 / 137,4 / 135,8 | 136,77 | 11,5 / 11,2 / 10,8 | 11,17 |
-| 512 | 169,5 / 167,5 / 164,9 | 167,30 | 11,8 / 11,4 / 11,1 | 11,43 |
-| 1024 | 202,0 / 198,3 / 194,4 | **198,23** | 11,5 / 11,2 / 11,0 | 11,23 |
-
-Contexte 2048, aucun cache GPU, MTP désactivé, quatre workers. Un gain de près de 88 % entre chunk 128 et 1024 dans ce protocole.
-
-### 7 — Combiner MMQ et cache dynamique
-
-| Slots/couche | Cache Gio | PP1024 moyen | TG128 moyen | Entrées hybrides GPU |
-|---:|---:|---:|---:|---:|
-| 0 | 0 | 167,30 | 11,43 | 0 % |
-| 10 | 0,36 | 168,77 | 11,60 | 8,0 % |
-| 15 | 0,54 | 166,40 | 11,37 | 11,5 % |
-| 20 | 0,72 | 163,70 | 12,10 | 15,1 % |
-
-Chunk 512, contexte 2048. Avec 20 slots, PP512/TG1024 donne 26,9 % d'entrées GPU et 14,8 / 12,4 / 10,9 t/s decode. La durée du decode et le throttling influencent les résultats.
-
-Le code confirme que le prefill MMQ collecte déjà les compteurs de routage. Le problème n'est donc pas leur absence. L'algorithme parcourt les couches depuis la première, avec seulement 8 remplacements globaux par rééquilibrage périodique (32 tokens en decode) ; les couches non parcourues ne voient pas non plus leurs scores décroître à cet appel. Le même biais potentiel existe dans le moteur moderne.
-
-### 8 — Augmenter le budget de remplacement
-
-Dernière expérience : même configuration, 20 slots, chunk 512, contexte 2048, PP512/TG256, trois passes. Seul le plafond de remplacements par appel change.
-
-| Budget | PP moyen | TG moyen | TG par passe | Hits GPU | Remplacements | Temps CPU cumulé |
-|---:|---:|---:|---|---:|---:|---:|
-| 8 | 170,17 | 11,67 | 10,8 / 12,4 / 11,8 | 8,1 % | 216 | 41 371 ms |
-| 32 | 165,73 | 12,53 | 12,8 / 12,5 / 12,3 | 13,3 % | 864 | 36 346 ms |
-| 128 | 161,47 | 13,10 | 13,6 / 13,0 / 12,7 | 25,1 % | 3456 | 33 066 ms |
-| 256 | 158,53 | **14,50** | 15,5 / 14,9 / 13,1 | **45,3 %** | 4498 | 26 140 ms |
-
-Le budget 256 améliore le decode moyen de 24,3 %, la part GPU de 37,2 points et réduit le temps CPU cumulé de 36,8 % par rapport à 8. Le prefill moyen baisse de 6,8 %. Le budget n'est pas forcément le seul facteur causal de la variation de débit (température, fréquences et routage peuvent varier). Les compteurs GPU/CPU concernent le chemin hybride, et excluent les entrées MMQ streamées : ne pas comparer directement aux compteurs du moteur moderne.
-
-## Architecture actuelle
+Le socle historique q36 dérive de Strata v0.2.15. Il exploite les kernels MMQ ggml et un driver spécialisé Qwen3.6. Il ne prend pas en charge Qwen4 à ce jour.
 
 ```mermaid
 flowchart LR
-    D[GGUF sur disque] -->|Chargement initial| R[RAM épinglée : tous les experts 9.27 Gio]
-    D -->|Poids denses| G[GPU : poids denses 1.65 Gio]
-    R -->|PCIe par couche| S[Staging MMQ double 0.59 Gio]
-    S --> P[Prefill GPU MMQ]
-    R -->|Experts chauds| C[Cache GPU 0.72 Gio / 20 slots]
+    D[GGUF sur disque] -->|Chargement initial| R[Experts en RAM épinglée]
+    D --> G[Poids denses GPU]
+    R -->|PCIe par couche| S[Double staging MMQ]
+    S --> P[Prefill GPU]
+    R --> C[Cache experts GPU]
     C --> H[Decode hybride]
-    R -->|Experts absents du cache| U[Pool CPU]
+    R --> U[Pool CPU AVX2]
     U --> H
-    P -->|Statistiques de routage| B[Rééquilibrage du cache]
+    P --> B[Statistiques de routage]
     B --> C
+    H --> B
 ```
 
-Les valeurs sont celles du prototype sans MTP, 20 slots. Le KV cache, activations, buffers d'attention, espaces de travail et allocations CUDA s'ajoutent à ce budget.
+**Prefill :** transfert des experts par couche, double buffering CUDA, réutilisation des poids pour les tokens d'un chunk. **Decode :** experts chauds calculés sur GPU, autres sur CPU, puis fusion des résultats. Le cache évolue selon le routage ; le budget de remplacements est global par appel et les rééquilibrages decode ont lieu tous les 32 tokens. Le prefill collecte déjà des statistiques. Le seuil hybride et le chemin MMQ dépendent du nombre de lignes et des formats compatibles.
 
-## Reproduction — prototype historique
+Comparé à une configuration llama.cpp historique avec -ngl 999 --n-cpu-moe 40, le placement ressemble à une séparation poids denses/experts, mais le driver et le staging explicites sont différents. Les versions récentes de llama.cpp proposent aussi des mécanismes de cache ; l'avantage de Mini-Strata doit être établi par la mesure.
 
-Les commandes ci-dessous utilisent directement notre branche publiée, qui contient les patches expérimentaux.
+## Trois modes mémoire
+
+Les trois modes sont une **architecture cible**. Seul le principe du mode Performance est expérimenté dans la branche actuelle.
+
+| Mode | VRAM | RAM | SSD pendant l'inférence |
+|---|---|---|---|
+| **Performance** | Poids denses, cache experts, KV et buffers | Tous les experts et tables nécessaires | Non prévu |
+| **Hybrid** | Idem, budget adaptatif | Tous les experts, cache PLE/Engram et KV | Entrées PLE manquantes |
+| **Extended** | Idem, staging borné | Experts chauds/tièdes, caches et KV | Experts froids et PLE |
+
+```mermaid
+flowchart TD
+    V[VRAM - calcul et caches chauds] <-->|PCIe| R[RAM - experts et contexte]
+    R <-->|Hybrid : PLE à la demande| E[SSD - table associative]
+    R <-->|Extended : cache misses| X[SSD - experts froids]
+```
+
+Les caches d'experts et de PLE doivent être indépendants : les premiers contiennent des matrices coûteuses à lire et à calculer, les seconds des lignes d'embeddings dont la latence et la localité comptent particulièrement. Le stockage hiérarchique s'inspire de Strata moderne ; auditer et réutiliser ses mécanismes avant d'en écrire de nouveaux. Le SSD n'est pas une extension gratuite de la RAM : un cache miss expert peut coûter plusieurs lectures et limiter fortement le decode. Aucun débit SSD théorique ne garantit des tokens/s.
+
+## Modèles : Ornith et Qwen4
+
+| Famille | Nitro | Desktop |
+|---|---|---|
+| Qwen3.6 UD-IQ2_XXS | Référence validée en benchmark | Comparaison identique prévue |
+| Ornith 1.5 35B | IQ1_M/IQ2_M à explorer | IQ3_XXS testé ; IQ2_M, APEX-i-mini, IQ3_S, IQ3_M, CRACK et Q4_K_M à explorer |
+| Qwen4 35B | IQ1/IQ2 puis Q3 avec stockage hiérarchique | IQ1/IQ2 puis Q3/Q4, Q5 exploratoire |
+
+Ornith est retenu pour la qualité et la vitesse constatées par l'utilisateur dans ses usages précédents. Ce n'est pas un classement universel des modèles.
+
+Inventaire desktop (tailles arrondies de ls -lh) : IQ1_M 8,6 Gio ; IQ2_M et APEX-i-mini 12 ; IQ3_XXS 14 ; IQ3_S et CRACK-Q3_K_M 16 ; IQ3_M 17 ; Q4_K_M 21. Les formats internes doivent être inspectés, notamment pour les down experts et projections denses. Aucun GGUF n'est distribué.
+
+**Qwen4 :** importer une base moderne dédiée, identifier précisément la géométrie des experts et de la table PLE/Engram. Sur le Nitro, viser Q3 avec SSD SATA pour PLE et éventuellement experts froids ; sur desktop, viser Q4 au-delà de 32 Go de RAM en conservant si possible tous les experts résidents et en streamant seulement la table associative. Les quantifications et capacités sont des cibles, non des résultats. Les modèles MoE 70–120B sont hors priorité.
+
+## Adaptive Context Engine
+
+L'objectif est une capacité jusqu'à 262 144 tokens pour les agents, lorsque le modèle le permet, sans réserver prématurément toute la VRAM ni déporter aveuglément tout le calcul d'attention sur CPU.
+
+### Taille du KV cache Qwen3.6
+
+10 couches d'attention globale, 2 têtes KV, dimension 256 ; 30 couches GDN à état récurrent. Sans MTP ni buffers annexes :
+
+| Contexte | FP32 | FP16 | Q8_0 | Q4_0 |
+|---:|---:|---:|---:|---:|
+| 32K | 1,25 Gio | 0,625 | 0,332 | 0,176 |
+| 128K | 5 Gio | 2,5 | 1,328 | 0,703 |
+| 256K | 10 Gio | 5 | 2,656 | **1,406** |
+
+Le moteur historique utilise FP32. Le moteur moderne a réussi une allocation 32K Q4 sur Nitro, mais le contexte n'était pas rempli. Le coût exact inclut aussi GDN, padding, buffers et métadonnées. Qwen4 nécessite un calcul propre à sa géométrie.
+
+### Stratégie proposée
+
+1. **Quantification Q4/Q8 et attention Split-K** : porter les kernels modernes compatibles Pascal/Turing et borner les espaces de travail.
+2. **KV paginé et élastique** : allouer au fil des tokens, céder progressivement des slots experts, conserver une marge CUDA et éviter les oscillations.
+3. **Attention hybride exacte** : CPU AVX2 sur les pages RAM, GPU sur les pages VRAM, fusion stable des statistiques softmax (max, somme exponentielle, somme pondérée). Tester également le streaming GPU par blocs ; choisir selon bande passante mesurée. Le résultat doit correspondre à l'attention complète au même format, hors arrondis.
+4. **Préfixes et checkpoints GDN** : réutiliser uniquement les tokens identiques, restaurer les états cohérents et invalider après modification/compression OpenCode.
+5. **Spéculation MTP** : amortir certaines lectures sur plusieurs tokens acceptés, après validation et mesure du taux d'acceptation.
+6. **Précision mixte et attention sélective** : expérimenter Q8 récent/Q4 ancien ou sélection de pages inspirée de QUEST, avec repli exact. Modes approximatifs explicitement optionnels et tests de rappel/code obligatoires.
+
+À 256K, retransférer 1,406 Gio de KV par token via PCIe à 13,8 Go/s prendrait environ 109 ms hors calcul ; d'où l'intérêt de ne transférer que les queries et résultats partiels ou de garder le maximum de pages sur GPU. Les performances réelles dépendront aussi du coût CPU.
+
+Voir [le plan technique détaillé](docs/ROADMAP.md#r2--adaptive-context-engine) pour les critères de validation et les formules.
+
+## Roadmap
+
+| Jalon | Chantier | État |
+|---|---|---|
+| R0 | Socle Pascal/Turing, Ornith, parité numérique | Benchmarks réussis ; validation ouverte |
+| R1 | Performance MMQ, DP4A Turing, caches et quantifications | En cours |
+| R2 | Adaptive Context Engine, 8K → 256K, sessions agents | Planifié |
+| R3 | Qwen4, modes Hybrid et Extended | Planifié |
+| R4 | Serveur OpenAI, OpenCode, profils et robustesse | Planifié |
+
+Objectifs exploratoires : 150–200 PP / 20–25 TG sur Nitro ; 200–250 PP / 30–40 TG sur desktop à contexte court ; desktop 15–20 TG à 256K réellement remplis. Ces valeurs ne sont pas garanties, ne constituent pas des résultats acquis et ne sont pas nécessairement simultanées. La priorité est la justesse puis le confort d'usage.
+
+[**Roadmap complète avec checklists, critères de sortie et stratégie de branches →**](docs/ROADMAP.md)
+
+## Reproduction
+
+Le code se trouve dans [experimental/pascal-iq2-mmq](https://github.com/nikodindon/mini-strata/tree/experimental/pascal-iq2-mmq). La branche main reste documentaire. Les trois patches historiques sont publiés ; le patch Ornith a été testé localement, sa présence sur GitHub n'est pas confirmée.
 
 ```bash
-git clone --branch experimental/pascal-iq2-mmq https://github.com/nikodindon/mini-strata.git strata-legacy-mmq
-cd strata-legacy-mmq
+git clone -b experimental/pascal-iq2-mmq https://github.com/nikodindon/mini-strata.git
+cd mini-strata
 
-cmake -S . -B build-sm61-mmq -G Ninja \
+# Pascal : ARCH=61 ; utiliser g++-12 si CUDA 12.0.
+# Turing : ARCH=75 ; CUDA 12.8 / g++-13 testé.
+ARCH=75
+cmake -S . -B build-sm${ARCH}-mmq -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CXX_COMPILER=/usr/bin/g++-12 \
-  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12 \
-  -DCMAKE_CUDA_ARCHITECTURES=61 \
+  -DCMAKE_CUDA_ARCHITECTURES=$ARCH \
   -DSTRATA_ENABLE_CUDA=ON \
-  -DSTRATA_EXPERIMENTAL_SM60=ON \
   -DSTRATA_NATIVE_EXPERTS=ON \
   -DSTRATA_MMQ=ON \
   -DSTRATA_MMQ_KQUANTS=ON \
   -DSTRATA_MMQ_TQ_OVERLAY=OFF \
   -DSTRATA_BUILD_TESTS=OFF
-cmake --build build-sm61-mmq --target strata-q36 -j 4
+cmake --build build-sm${ARCH}-mmq --target strata-q36 -j 4
 ```
 
-Modèle : [Unsloth Qwen3.6-35B-A3B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF). Utiliser le même fichier mq8 converti pour les comparaisons.
+Sur Pascal ajouter -DSTRATA_EXPERIMENTAL_SM60=ON, -DCMAKE_CXX_COMPILER=/usr/bin/g++-12 et -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12 lors de la configuration.
 
-### Configuration mixte actuelle
+Exemple desktop, à utiliser avec le patch Ornith :
 
 ```bash
-MODEL=/path/to/Qwen3.6-35B-A3B-UD-IQ2_XXS.mq8.gguf
-
+MODEL=/path/to/Ornith-1.5-35B-IQ3_XXS.gguf
 STRATA_Q8_PACKED=0 \
 STRATA_Q36_LOW_VRAM=1 \
 STRATA_Q36_ATT_SCORE_M=2 \
 STRATA_Q36_NO_MTP_BLOCK=1 \
 STRATA_Q36_SWAP_BUDGET=256 \
-./build-sm61-mmq/strata-q36 \
-  --model "$MODEL" \
-  --max-context 2048 \
-  --chunk 512 \
-  --hybrid-rows 8 \
-  --expert-slots 20 \
-  --pool-workers 4 \
-  --mtp 0 \
-  --bench-pp 512 \
-  --bench-tg 256
+./build-sm75-mmq/strata-q36 \
+  --model "$MODEL" --max-context 2048 --chunk 1024 \
+  --hybrid-rows 8 --expert-slots 10 --pool-workers 6 \
+  --mtp 0 --bench-pp 1024 --bench-tg 512
 ```
 
-Pour reproduire le record prefill : chunk 1024, PP1024, TG128, remplacer --expert-slots 20 par --expert-vram 0 ; omettre la variable de budget.
+Sur Nitro, le [journal historique](docs/RESEARCH-LOG.md) donne le modèle exact, son SHA256, le build et les commandes de reproduction. Attention : les switches LOW_VRAM et NO_MTP_BLOCK sont activés par leur présence, même avec la valeur 0. Le petit buffer de scores actuel n'est pas validé pour les contextes longs.
 
-### Variables expérimentales
+## Organisation et provenance
 
-| Variable | Rôle |
-|---|---|
-| STRATA_Q36_LOW_VRAM | Active le redimensionnement de l'attention après init |
-| STRATA_Q36_ATT_SCORE_M | Capacité en millions binaires d'éléments ; 2 = 12 Mio pour les deux buffers |
-| STRATA_Q36_NO_MTP_BLOCK | Ne charge pas le bloc MTP ; nécessite --mtp 0 |
-| STRATA_Q36_SWAP_BUDGET | Plafond global par appel à rebalance ; défaut historique inchangé si absent |
+- main : documentation, décisions, roadmap.
+- experimental/pascal-iq2-mmq : moteur historique testé sur les deux GPU.
+- Futures branches turing-dp4a, adaptive-context et qwen4-tiered-storage : à créer au premier changement de code, depuis la base pertinente. Pas de branches vides ni de fusion automatique d'historiques indépendants.
 
-Les deux switches Low-VRAM et No-MTP sont activés par leur présence, même si leur valeur est 0 : les supprimer avec unset pour les désactiver. La petite taille des scores est réservée aux contextes testés : au-delà il faut garantir la capacité d'une ligne complète de scores et adapter les allocations.
+Base historique : [Strata v0.2.15](https://github.com/Niko1221/Strata/tree/v0.2.15), commit c77572806. Référence moderne initiale : [keinebenutzer/mini_strata](https://github.com/keinebenutzer/mini_strata), snapshot e2999a0. Patches publiés : 9d75a53, bf48869, ab5247e. Voir [llama.cpp](https://github.com/ggml-org/llama.cpp), [Unsloth](https://huggingface.co/unsloth) et [QUEST](https://arxiv.org/abs/2406.10774) pour les bases et pistes de recherche.
 
-## Feuille de route
+Projet indépendant, sans affiliation officielle avec Strata ou les auteurs des modèles. Les licences et attributions des composants amont restent applicables. Aucun GGUF ni binaire n'est ajouté par cette mise à jour documentaire.
 
-### Phase A — validation et consolidation
-- [x] Build Pascal sm_61 et exécution IQ2_XXS.
-- [x] Restaurer le backend MMQ historique et vérifier les instructions DP4A.
-- [x] Réduire les buffers d'attention, corriger les underflows.
-- [x] Retirer le MTP inutilisé et récupérer 1 Gio de staging.
-- [x] Atteindre 200 t/s en pointe sur le portable.
-- [x] Faire cohabiter MMQ et cache GPU.
-- [x] Tester les budgets 8/32/128/256.
-- [x] Publier le moteur historique patché avec son historique amont et sa provenance.
-- [ ] Comparer les logits sur séquences de tokens fixes (MMQ vs grouped/CPU et référence llama.cpp si possible). Tester plusieurs chunks, vérifier NaN/Inf, top-k et erreurs numériques.
-- [ ] Tester des prompts réels et une génération cohérente ; distinguer variations de quantification et erreurs de kernels.
+## Documentation
 
-### Phase B — cache et decode
-- [ ] Budget 512 et budget adaptatif, mesurer coût des copies et débit soutenu.
-- [ ] Préremplissage des experts chauds après prefill, vérifier les appels à rebalance et reset.
-- [ ] Rééquilibrage équitable ou classement global par bénéfice attendu, décroissance des scores sur toutes les couches.
-- [ ] Instrumenter hits, swaps et temps par couche, distinguer prefill et decode.
-- [ ] Allocation non uniforme de slots selon la localité.
-- [ ] Évaluer staging réduit / simple buffering / staging partagé avec cache, sans corruption ni dépassement de tampon.
-- [ ] Objectif exploratoire : 25–30 t/s decode, non atteint.
+- [Roadmap technique](docs/ROADMAP.md) — chantiers, architecture cible, validation.
+- [Journal de recherche historique](docs/RESEARCH-LOG.md) — restauration MMQ, mesures Pascal et commandes exactes.
 
-### Phase C — contexte et intégration
-- [ ] Porter KV cache quantifié q4_0 / q8 et attention Split-K du moteur moderne, avec tests de parité.
-- [ ] Valider contextes réellement remplis à 8K, 32K, 64K, puis 128K et 256K (objectifs, pas résultats).
-- [ ] Évaluer la spéculation MTP et éventuellement DFlash seulement après consolidation mémoire.
-- [ ] Serveur API et intégration OpenCode, mesures TTFT et débit en usage réel.
-
-### Phase D — campagne desktop
-- [ ] Reproduire sur GTX 1650 Super 4 Gio + Ryzen 5 1600 AF + 32 Go RAM avec le même GGUF et les mêmes longueurs de prompts.
-- [ ] Compiler pour sm_75, vérifier les kernels sélectionnés et documenter l'environnement.
-- [ ] Comparer MMQ Pascal/Turing et chemins natifs modernes, puis llama.cpp à quantification et protocole identiques.
-- [ ] Exploiter les 32 Go de RAM pour explorer des quantifications plus hautes et de plus grands contextes, sans dépendance au SSD pour les experts.
-
-## Méthodologie et limites
-
-Tous les résultats proviennent des logs locaux du 10 décembre 2026. Les moyennes sont arithmétiques sur trois passes, warmup séparé. Les benchmarks synthétiques ne sont pas des tests de qualité ; la parité des logits est un jalon bloquant avant toute revendication de fiabilité. L'utilisation GPU n'est pas un taux de FLOPS. Le throttling du portable est accepté, mais documenté. Les comparaisons entre moteurs ou entre longueurs de prompt différentes ne sont qu'indicatives.
-
-Le modèle est chargé en mémoire dans les configurations testées, mais le fichier doit évidemment être stocké quelque part. Le projet ne promet pas que tous les futurs modèles ou contextes tiendront en RAM. La piste de streaming depuis SSD n'est pas une priorité à ce stade.
-
-## Remerciements et provenance
-
-Ce travail expérimental s'appuie sur Strata, le fork mini_strata, les kernels historiques issus de llama.cpp et les quantifications d'Unsloth. Les auteurs et licences respectifs doivent être conservés lors de l'import des sources. Le nom Mini-Strata désigne ici ce laboratoire de recherche, sans affiliation officielle avec les projets amont.
+Les résultats sont issus des logs locaux ; les moyennes sont arithmétiques sur trois passes. Mesurer PP, TG soutenu, TTFT, VRAM/RAM, hits, I/O et qualité sur des contextes réellement remplis. Ne jamais présenter un prototype fonctionnant sans erreur comme numériquement validé.
