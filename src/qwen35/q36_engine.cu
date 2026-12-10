@@ -2482,13 +2482,21 @@ struct Engine {
     /// over all layers, between forwards (the copies are on the engine's stream).
     size_t rebalance_cursor = 0;
 
-    void rebalance(int max_swaps) {
+    void rebalance(int max_swaps, bool after_prompt = false) {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
         const int64_t ne = m->g.n_expert;
-        if (const char* v = std::getenv("STRATA_Q36_SWAP_BUDGET")) {
-            max_swaps = std::max(1, std::min(4096, std::atoi(v)));
-        }
+        const char* swap_env = after_prompt
+            ? std::getenv("STRATA_Q36_PREFILL_SWAP_BUDGET")
+            : nullptr;
+
+        if (!swap_env)
+            swap_env = std::getenv("STRATA_Q36_SWAP_BUDGET");
+
+        if (swap_env)
+            max_swaps = std::max(0, std::min(4096, std::atoi(swap_env)));
+
+        if (max_swaps == 0) return;
         static const bool cache_v2 =
             std::getenv("STRATA_Q36_CACHE_V2") != nullptr;
 
@@ -2700,11 +2708,11 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             if (!on_chunk(i + T)) {
-                if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+                if (m->hybrid) rebalance(hybrid_swaps_after_prompt, true);
                 return i + T;
             }
         }
-        if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+        if (m->hybrid) rebalance(hybrid_swaps_after_prompt, true);
         return n;
     }
 
