@@ -17,6 +17,7 @@
 // Modes: --serve (serve/server.py's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS [--n N]
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
+#include "ggml.h"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -956,8 +957,28 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
             for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float) (int8_t) q[2 + j];
         }
     } else {
-        std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
-        std::exit(1);
+        const ggml_type_traits* traits = nullptr;
+
+        if (t.type < GGML_TYPE_COUNT) {
+            traits = ggml_get_type_traits(
+                static_cast<ggml_type>(t.type));
+        }
+
+        if (!traits || !traits->to_float ||
+            traits->blck_size <= 0 ||
+            h.size() % traits->blck_size != 0) {
+            std::fprintf(stderr,
+                "strata-q36: cannot dequantize %s (%s) to F32\n",
+                t.name.c_str(), t.type_name());
+            std::exit(1);
+        }
+
+        traits->to_float(src, h.data(),
+                         static_cast<int64_t>(h.size()));
+
+        std::fprintf(stderr,
+            "strata-q36: dequantized %s from %s to F32\n",
+            t.name.c_str(), t.type_name());
     }
     float* d = nullptr;
     CK(cudaMalloc(&d, h.size() * 4));
