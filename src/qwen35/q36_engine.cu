@@ -1293,12 +1293,19 @@ struct Engine {
     struct Hy {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
+        std::vector<uint64_t> stat_counts;
+        uint64_t stat_hits = 0;
+        uint64_t stat_misses = 0;
+        double stat_cpu_ms = 0.0;
         int32_t* slot_of_d = nullptr;
 #if defined(STRATA_Q36_CPU_POOL)
         strata::kernels::cpu::NativeFmt fmt;
 #endif
     };
     std::vector<Hy> hy;
+
+    bool layer_stats = std::getenv(
+        "STRATA_Q36_LAYER_STATS") != nullptr;
     int hybrid_t = 32;
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
@@ -2455,6 +2462,16 @@ struct Engine {
             const int x = h_ids[e];
             if (!defer) H.score[(size_t) x] += 1.0;
             h_miss[e] = H.slot_of[(size_t) x] < 0;
+
+            if (layer_stats && !warming && T == 1
+                && !H.stat_counts.empty()) {
+                ++H.stat_counts[(size_t) x];
+
+                if (h_miss[e])
+                    ++H.stat_misses;
+                else
+                    ++H.stat_hits;
+            }
             if (!h_miss[e]) continue;
             ++n_miss;
             const int t = e / Kp;
@@ -2478,7 +2495,11 @@ struct Engine {
         hy_gpu += n_ent - n_miss;
         if (n_miss == 0) return;
         pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
-        hy_cpu_ms += ms_since(t0);
+        const double elapsed_cpu_ms = ms_since(t0);
+        hy_cpu_ms += elapsed_cpu_ms;
+
+        if (layer_stats && !warming && T == 1)
+            H.stat_cpu_ms += elapsed_cpu_ms;
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
@@ -3230,6 +3251,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             H.exp_in_slot[(size_t) s] = s;
         }
         H.score.assign((size_t) ne, 0.0);
+
+        if (E.layer_stats)
+            H.stat_counts.assign((size_t) ne, 0);
         CK(cudaMalloc(&H.slot_of_d, (size_t) ne * 4));
         CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
         if (!C::native_fmt(L.L.gu_type, L.L.d_type, g.n_embd, g.n_ff, H.fmt, err)) return false;
@@ -4162,6 +4186,29 @@ int strata::qwen35::run(int argc, char** argv) {
                 for (const auto& kv : E.v_by)
                     std::fprintf(stderr, "strata-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
             if (!E.m->hybrid) return;
+            if (E.layer_stats) {
+                for (size_t li = 0; li < E.hy.size(); ++li) {
+                    const auto& H = E.hy[li];
+                    if (H.stat_counts.empty()) continue;
+
+                    const auto& L = li < E.m->layers.size()
+                        ? E.m->layers[li] : E.m->mtp;
+
+                    std::fprintf(stderr,
+                        "LAYERSTAT %zu %d %zu %llu %llu %.3f",
+                        li, L.n_slots, (size_t) L.stride,
+                        (unsigned long long) H.stat_hits,
+                        (unsigned long long) H.stat_misses,
+                        H.stat_cpu_ms);
+
+                    for (auto v : H.stat_counts)
+                        std::fprintf(stderr, " %llu",
+                            (unsigned long long) v);
+
+                    std::fprintf(stderr, "\n");
+                }
+            }
+
             const long long n = E.hy_cpu + E.hy_gpu;
             std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
                          "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,
