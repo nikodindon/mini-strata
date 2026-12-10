@@ -2463,6 +2463,9 @@ struct Engine {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
         const int64_t ne = m->g.n_expert;
+        if (const char* v = std::getenv("STRATA_Q36_SWAP_BUDGET")) {
+            max_swaps = std::max(1, std::min(4096, std::atoi(v)));
+        }
         int left = max_swaps;
         for (size_t li = 0; li < hy.size() && left > 0; ++li) {
             Hy& H = hy[li];
