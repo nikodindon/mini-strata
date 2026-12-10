@@ -100,3 +100,18 @@ Le moteur historique q36 ne prend pas en charge Qwen4. Importer une base moderne
 | experimental/qwen4-tiered-storage | Créer depuis une base moderne épinglée au moment de l'import, pas depuis q36 par défaut |
 
 Ne pas créer de branches vides prématurément. Les chantiers n'ont pas tous le même ancêtre ; conserver historique et licences, petits commits testables, aucun GGUF ni log privé dans Git. Ne pas fusionner automatiquement les historiques indépendants de main et du moteur.
+
+## R5 — Catalogue multi-modèles et extensibilité
+
+Après stabilisation d'Ornith et du moteur Qwen4, étudier une interface commune pour les architectures, chargeurs GGUF, kernels, routage MoE, gestion KV/états récurrents, stockage et templates agentiques. Ne pas imposer une abstraction coûteuse au chemin chaud avant de disposer de plusieurs backends validés.
+
+| Modèle | Intérêt | Priorité |
+|---|---|---|
+| Ornith 1.5 35B-A3B IQ3_XXS | Référence fixe du sprint desktop | Immédiate |
+| Qwen3.6 35B-A3B | Témoin de parité et de portabilité des optimisations | Immédiate |
+| Qwen4 35B | PLE/Engram et stockage hiérarchique | R3 |
+| Laguna XS 2.1 | Candidat programmation agentique | À évaluer |
+| Nemotron 3.5 Lightning 30B-A3B | Candidat architecture hybride et contexte long | À évaluer |
+| LFM2.5 24B-A2B | Candidat faible coût actif, notamment Nitro | À évaluer |
+
+Ces candidats ne sont pas déclarés compatibles : vérifier les model cards, licences, géométrie, formats GGUF, contexte natif et kernels au moment de leur intégration. Comparer qualité sur tâches OpenCode, mémoire réelle, PP/TG, TTFT et stabilité. Prévoir un registre de capacités par backend, une découverte des GGUF locaux et des profils matériels ; refuser explicitement les architectures non prises en charge. Aucun nouveau téléchargement ou portage pendant le sprint Ornith IQ3_XXS. Ne créer une branche par architecture qu'au premier patch concret.
