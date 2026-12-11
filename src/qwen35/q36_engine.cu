@@ -505,6 +505,175 @@ __global__ void k_kv_i8_f16(const int8_t* kc, const int8_t* vc, const float* ksc
     v16[i] = __float2half((float) vc[src] * vsc[sl]);
 }
 
+// Q4 KV kernels ported from Strata e2999a0.
+__device__ __forceinline__ void fwht256_row(float* b) {
+    for (int h = 1; h < 256; h <<= 1) {
+        __syncthreads();
+        const int i = (int) threadIdx.x;
+        if ((i & h) == 0) {
+            const float a = b[i], c = b[i + h];
+            b[i] = a + c;
+            b[i + h] = a - c;
+        }
+    }
+    __syncthreads();
+    b[threadIdx.x] *= 0.0625f;
+    __syncthreads();
+}
+
+__global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+                               float* q, float* gate, int8_t* kc, int8_t* vc, __half* ksc, __half* vsc, int H, int HKV,
+                               int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
+                               const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
+    __shared__ float sh[kThreads];
+    __shared__ float buf[256], kb[256], vb[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
+    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    if (rs.kc) {
+        kc = (int8_t*) rs.kc[rs.slot[t]];
+        vc = (int8_t*) rs.vc[rs.slot[t]];
+        ksc = (__half*) rs.ksc[rs.slot[t]];
+        vsc = (__half*) rs.vsc[rs.slot[t]];
+    }
+    const bool isq = head < H;
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
+        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else {
+        const int kh = head - H, lane = i & 31;
+        kb[i] = v;
+        vb[i] = vx[((size_t) t * HKV + kh) * HD + i];
+        // always, for both: unrotated 4-bit codes are not offered.  K and V are rotated here, the query the same
+        // way (<Hq,Hk> = <q,k>), and the output (a mix of rotated V) is rotated back on the way out.
+        fwht256_row(kb);
+        fwht256_row(vb);
+        v = kb[i];
+        const float vv = vb[i];
+        const size_t base = (size_t) kh * ctx + pos;
+        float amk = fabsf(v);
+        for (int off = 16; off > 0; off >>= 1) amk = fmaxf(amk, __shfl_xor_sync(0xffffffffu, amk, off));
+        const float sk = amk > 0.f ? amk / 7.f : 1.f;
+        const int qk = max(-8, min(7, __float2int_rn(v / sk)));
+        const int qkp = __shfl_down_sync(0xffffffffu, qk, 1);
+        if ((lane & 1) == 0) kc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qk & 0xF) | ((qkp & 0xF) << 4));
+        if (lane == 0) ksc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sk);
+        float amv = fabsf(vv);
+        for (int off = 16; off > 0; off >>= 1) amv = fmaxf(amv, __shfl_xor_sync(0xffffffffu, amv, off));
+        const float sv = amv > 0.f ? amv / 7.f : 1.f;
+        const int qv = max(-8, min(7, __float2int_rn(vv / sv)));
+        const int qvp = __shfl_down_sync(0xffffffffu, qv, 1);
+        if ((lane & 1) == 0) vc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
+        if (lane == 0) vsc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sv);
+    }
+}
+
+__global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
+                             const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                             float* pacc, float* pm, float* pl, RowSel rs) {
+    constexpr int HD = 256;
+    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
+    const int c = blockIdx.x, row = blockIdx.y;
+    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    if (rs.kc) {
+        kc = (const int8_t*) rs.kc[rs.slot[t]];
+        vc = (const int8_t*) rs.vc[rs.slot[t]];
+        ksc = (const __half*) rs.ksc[rs.slot[t]];
+        vsc = (const __half*) rs.vsc[rs.slot[t]];
+    }
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+    const int j = threadIdx.x;
+    qs[j] = q[((size_t) t * H + h) * HD + j];
+    __syncthreads();
+    fwht256_row(qs);   // the query into the Hadamard basis too: <Hq, Hk> = <q, k>, so the scores are unchanged
+    const int p = p0 + j;
+    float s = -INFINITY;
+    if (p < npos) {
+        const int8_t* kp = kc + ((size_t) kvh * ctx + p) * (HD / 2);
+        const __half* ksp = ksc + ((size_t) kvh * ctx + p) * (HD / 32);
+        float a = 0.f;
+        for (int b = 0; b < HD / 32; ++b) {
+            const float bs = __half2float(ksp[b]);
+            const int8_t* pk = kp + b * 16;
+            for (int t2 = 0; t2 < 16; ++t2) {
+                const int by = (int) (unsigned char) pk[t2];
+                int lo = by & 0xF, hi = (by >> 4) & 0xF;
+                if (lo > 7) lo -= 16;
+                if (hi > 7) hi -= 16;
+                const int i0 = b * 32 + t2 * 2;
+                a += (qs[i0] * (float) lo + qs[i0 + 1] * (float) hi) * bs;
+            }
+        }
+        s = a * scale;
+    }
+    const float m = block_max(s, sh);
+    const float e = p < npos ? expf(s - m) : 0.f;
+    sc[j] = e;
+    const float l = block_sum(e, sh);
+    const int n = min(kChunkCells, npos - p0);
+    float acc = 0.f;
+    const int8_t* vp = vc + ((size_t) kvh * ctx + p0) * (HD / 2);
+    const __half* vs = vsc + ((size_t) kvh * ctx + p0) * (HD / 32);
+    for (int k = 0; k < n; ++k) {
+        const int by = (int) (unsigned char) vp[(size_t) k * (HD / 2) + (j >> 1)];
+        int nib = (by >> ((j & 1) * 4)) & 0xF;
+        if (nib > 7) nib -= 16;
+        acc += sc[k] * __half2float(vs[(size_t) k * (HD / 32) + (j >> 5)]) * (float) nib;
+    }
+    ob[j] = acc;
+    fwht256_row(ob);   // back out of the Hadamard basis: the output is a mix of rotated V and H is its own inverse
+    const size_t o = (size_t) row * n_chunk + c;
+    pacc[o * HD + j] = ob[j];
+    if (j == 0) {
+        pm[o] = m;
+        pl[o] = l;
+    }
+}
+
+__global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc, __half* k16,
+                            __half* v16, int ctx, int P, int HD, int HKV) {
+    // one block per (KV head, cell): the codes are dequantised into shared, rotated back out of the Hadamard basis
+    // the store put them in, and written out.  The prompt path's GEMMs then see plain unrotated operands.
+    __shared__ float kb[256], vb[256];
+    if (HD != 256) return;                       // the rotation is 256 points (the q36 geometry's head_dim)
+    const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
+    const int d = (int) threadIdx.x;
+    const size_t src = ((size_t) kvh * ctx + (size_t) cell) * (size_t) HD;
+    const int kby = (int) (unsigned char) kc[src / 2 + (size_t) (d >> 1)];
+    const int vby = (int) (unsigned char) vc[src / 2 + (size_t) (d >> 1)];
+    int kn = (kby >> ((d & 1) * 4)) & 0xF, vn = (vby >> ((d & 1) * 4)) & 0xF;
+    if (kn > 7) kn -= 16;
+    if (vn > 7) vn -= 16;
+    const size_t sl = ((size_t) kvh * ctx + (size_t) cell) * (size_t) (HD / 32) + (size_t) (d >> 5);
+    kb[d] = (float) kn * __half2float(ksc[sl]);
+    vb[d] = (float) vn * __half2float(vsc[sl]);
+    fwht256_row(kb);
+    fwht256_row(vb);
+    const int64_t o = ((int64_t) kvh * P + cell) * HD + d;
+    k16[o] = __float2half(kb[d]);
+    v16[o] = __float2half(vb[d]);
+}
+
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
@@ -1404,19 +1573,73 @@ struct Engine {
     unsigned long long* grp_ptr;
     float *pacc, *pm, *pl, *amv;
     int32_t* ami;
-    bool kv_fp16 =
-        std::getenv("STRATA_Q36_KV_FP16") != nullptr;
+    enum KvMode {
+        KV_FP32,
+        KV_FP16,
+        KV_INT8
+    };
 
-    size_t kv_elem_bytes() const {
-        return kv_fp16 ? sizeof(__half) : sizeof(float);
+    KvMode kv_mode = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_KV_MODE");
+
+        if (!v)
+            return std::getenv("STRATA_Q36_KV_FP16")
+                ? KV_FP16 : KV_FP32;
+
+        const std::string mode(v);
+
+        if (mode == "fp32" || mode == "f32")
+            return KV_FP32;
+
+        if (mode == "fp16" || mode == "f16")
+            return KV_FP16;
+
+        if (mode == "int8" || mode == "q8" ||
+            mode == "q8_0" || mode == "fp8")
+            return KV_INT8;
+
+        std::fprintf(stderr,
+            "Unsupported KV mode: %s\n", v);
+        std::exit(1);
+    }();
+
+    const char* kv_name() const {
+        if (kv_mode == KV_FP32) return "fp32";
+        if (kv_mode == KV_FP16) return "fp16";
+        return "int8";
+    }
+
+    size_t kv_row_bytes(size_t hd) const {
+        if (kv_mode == KV_FP32) return hd * 4;
+        if (kv_mode == KV_FP16) return hd * 2;
+        return hd;
+    }
+
+    size_t kv_scale_bytes(size_t hd) const {
+        (void) hd;
+        return kv_mode == KV_INT8 ? sizeof(float) : 0;
+    }
+
+    size_t kv_total_row_bytes(size_t hd) const {
+        return kv_row_bytes(hd) + kv_scale_bytes(hd);
     }
 
     float* alloc_kv(size_t elems) const {
-        if (!kv_fp16)
-            return dalloc(elems);
+        const size_t hd = (size_t) m->g.head_dim;
+        const size_t bytes =
+            elems / hd * kv_row_bytes(hd);
 
         return reinterpret_cast<float*>(
-            dalloc_t<__half>(elems));
+            dalloc_t<uint8_t>(bytes));
+    }
+
+    float* alloc_kv_scale(size_t rows) const {
+        const size_t bytes =
+            rows * kv_scale_bytes(m->g.head_dim);
+
+        return bytes ? reinterpret_cast<float*>(
+            dalloc_t<uint8_t>(bytes)) : nullptr;
     }
 
     bool split_prefill_att = [] {
@@ -1426,7 +1649,8 @@ struct Engine {
     }();
 
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
-    std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
+    std::vector<float*> conv, S, kc, vc;
+        std::vector<float*> ksc, vsc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1477,6 +1701,7 @@ struct Engine {
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
         std::vector<float*> conv, S, kc, vc;
+        std::vector<float*> ksc, vsc;
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1490,6 +1715,9 @@ struct Engine {
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr, **d_kc_tab = nullptr, **d_vc_tab = nullptr;
+    float **d_ksc_tab = nullptr,
+          **d_vsc_tab = nullptr;
+
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
@@ -1625,19 +1853,25 @@ struct Engine {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
                 ss.kc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.ksc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
                 ss.vc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.vsc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
                 ss.kc.push_back(nullptr);
+                ss.ksc.push_back(nullptr);
                 ss.vc.push_back(nullptr);
+                ss.vsc.push_back(nullptr);
             }
         }
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
             ss.kc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.ksc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
             ss.vc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.vsc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
         }
         ss.hlast = dalloc((size_t) g.n_embd);
     }
@@ -1652,6 +1886,7 @@ struct Engine {
     void load_cur() {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
+        ksc = ss.ksc; vsc = ss.vsc;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -2021,7 +2256,7 @@ struct Engine {
             // the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t per = ((size_t) g.n_head_kv * g.head_dim * 2 * kv_elem_bytes()) * (size_t) ctx * n_attn +
+            const size_t per = ((size_t) g.n_head_kv * 2 * kv_total_row_bytes(g.head_dim)) * (size_t) ctx * n_attn +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
@@ -2038,7 +2273,7 @@ struct Engine {
             if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
                 const size_t shared_tok = split_prefill_att ? 0 :
                     (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
-                const size_t kv_tok = ((size_t) g.n_head_kv * g.head_dim * 2 * kv_elem_bytes()) * n_attn;
+                const size_t kv_tok = ((size_t) g.n_head_kv * 2 * kv_total_row_bytes(g.head_dim)) * n_attn;
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
                 for (const Layer& L : m->layers) {
@@ -2069,8 +2304,27 @@ struct Engine {
                     hk[li * n_sess + s_] = sess[(size_t) s_].kc[li];
                     hv[li * n_sess + s_] = sess[(size_t) s_].vc[li];
                 }
-            const std::pair<float***, std::vector<float*>*> tabs[4] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs},
-                                                                          {&d_kc_tab, &hk}, {&d_vc_tab, &hv}};
+            std::vector<float*> hks(hk.size(), nullptr);
+            std::vector<float*> hvs(hv.size(), nullptr);
+
+            for (size_t li = 0;
+                 li < sess[0].kc.size(); ++li) {
+                for (int j = 0; j < n_sess; ++j) {
+                    const size_t i = li * n_sess + j;
+                    hks[i] = sess[j].ksc[li];
+                    hvs[i] = sess[j].vsc[li];
+                }
+            }
+
+            const std::pair<float***,
+                std::vector<float*>*> tabs[6] = {
+                    {&d_conv_tab, &hc},
+                    {&d_S_tab, &hs},
+                    {&d_kc_tab, &hk},
+                    {&d_vc_tab, &hv},
+                    {&d_ksc_tab, &hks},
+                    {&d_vsc_tab, &hvs}
+                };
             for (const auto& tb : tabs) {
                 CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
                 CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
@@ -2532,8 +2786,23 @@ struct Engine {
                 rs.delta = d_rdelta;
                 rs.kc = d_kc_tab + li * n_sess;
                 rs.vc = d_vc_tab + li * n_sess;
+                rs.ksc = d_ksc_tab + li * n_sess;
+                rs.vsc = d_vsc_tab + li * n_sess;
             }
-            if (kv_fp16) {
+            if (kv_mode == KV_INT8) {
+                k_attn_prep_q8<<<
+                    dim3(H + HKV, T),
+                    kThreads, 0, st>>>(
+                        qg, kx, vx,
+                        L.q_norm, L.k_norm, q, gate,
+                        rows_mode ? nullptr : (int8_t*) kc[li],
+                        rows_mode ? nullptr : (int8_t*) vc[li],
+                        rows_mode ? nullptr : ksc[li],
+                        rows_mode ? nullptr : vsc[li],
+                        H, HKV, HD, m->n_rot, dpos, ctx,
+                        m->rope_base, m->eps, d_delta,
+                        mtab_now, rs);
+            } else if (kv_mode == KV_FP16) {
                 k_attn_prep_h<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : (__half*) kc[li],
                                                               rows_mode ? nullptr : (__half*) vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs);
@@ -2558,7 +2827,15 @@ struct Engine {
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                if (kv_fp16) {
+                if (kv_mode == KV_INT8) {
+                    k_kv_i8_f16<<<
+                        grid1((int64_t) HKV * P * HD),
+                        kThreads, 0, st>>>(
+                            (int8_t*) kc[li],
+                            (int8_t*) vc[li],
+                            ksc[li], vsc[li],
+                            k16, v16, ctx, P, HD, HKV);
+                } else if (kv_mode == KV_FP16) {
                     const size_t width =
                         (size_t) P * HD * sizeof(__half);
 
@@ -2616,7 +2893,21 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    if (kv_fp16) {
+                    if (kv_mode == KV_INT8) {
+                        k_attn_part8<<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const int8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const int8_t*) vc[li],
+                                rows_mode ? nullptr : ksc[li],
+                                rows_mode ? nullptr : vsc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                    } else if (kv_mode == KV_FP16) {
                         k_attn_part16<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const __half*) kc[li],
                                                                          rows_mode ? nullptr : (const __half*) vc[li], dpos, t0, H, HKV, ctx,
                                                                          1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
@@ -3678,7 +3969,7 @@ struct Engine {
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * g.head_dim * kv_elem_bytes();
+        const size_t row = (size_t) ctx * kv_row_bytes(g.head_dim);
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
@@ -3686,10 +3977,28 @@ struct Engine {
                                    cudaMemcpyDeviceToDevice, st));
             }
             if (a.kc[l] && a.pos > 0) {
-                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * g.head_dim * kv_elem_bytes(), (size_t) g.n_head_kv,
+                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * kv_row_bytes(g.head_dim), (size_t) g.n_head_kv,
                                      cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * g.head_dim * kv_elem_bytes(), (size_t) g.n_head_kv,
+                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * kv_row_bytes(g.head_dim), (size_t) g.n_head_kv,
                                      cudaMemcpyDeviceToDevice, st));
+
+                const size_t sb =
+                    kv_scale_bytes(g.head_dim);
+
+                if (sb) {
+                    const size_t sp = (size_t) ctx * sb;
+                    const size_t sw = (size_t) a.pos * sb;
+
+                    CK(cudaMemcpy2DAsync(
+                        b.ksc[l], sp, a.ksc[l], sp,
+                        sw, g.n_head_kv,
+                        cudaMemcpyDeviceToDevice, st));
+
+                    CK(cudaMemcpy2DAsync(
+                        b.vsc[l], sp, a.vsc[l], sp,
+                        sw, g.n_head_kv,
+                        cudaMemcpyDeviceToDevice, st));
+                }
             }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
@@ -5132,6 +5441,13 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
+    if (std::string(E.kv_name()) == "int8" &&
+        m.g.head_dim != 256) {
+        std::fprintf(stderr,
+            "INT8 KV requires head_dim=256\n");
+        return 1;
+    }
+
     E.init(m, ctx, chunk, batch, vision);
 
     {
@@ -5142,15 +5458,15 @@ int strata::qwen35::run(int argc, char** argv) {
 
         const size_t bytes =
             (size_t) m.g.n_head_kv *
-            m.g.head_dim * 2 *
-            E.kv_elem_bytes() * n_attn *
+            2 * E.kv_total_row_bytes(m.g.head_dim)
+            * n_attn *
             (size_t) ctx;
 
         std::fprintf(stderr,
             "KV: format=%s, context=%d, "
             "attention_layers=%zu, "
             "storage=%.3f MiB/session\n",
-            E.kv_fp16 ? "fp16" : "fp32",
+            E.kv_name(),
             ctx, n_attn,
             (double) bytes / (1 << 20));
     }
