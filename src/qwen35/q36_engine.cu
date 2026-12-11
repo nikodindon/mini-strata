@@ -2420,7 +2420,14 @@ struct Engine {
                 const bool dev = H.slot_of[(size_t) x] >= 0;
                 int y = x + 1;
                 if (dev)   // consecutive slots holding consecutive experts
-                    while (y < ne && H.slot_of[(size_t) y] == H.slot_of[(size_t) y - 1] + 1) ++y;
+                    while (y < ne &&
+                           H.slot_of[(size_t) y] >= 0 &&
+                           expert_slot_address(
+                               L, (size_t) H.slot_of[(size_t) y])
+                           == expert_slot_address(
+                               L, (size_t) H.slot_of[(size_t) y - 1])
+                              + L.stride)
+                        ++y;
                 else
                     while (y < ne && H.slot_of[(size_t) y] < 0) ++y;
                 const size_t n = (size_t) (y - x) * L.stride;
@@ -3265,6 +3272,14 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         && std::getenv("STRATA_Q36_UEA")
         && std::getenv("STRATA_Q36_UEA_ARENA");
 
+    const bool reverse_slots =
+        std::getenv("STRATA_Q36_UEA_REVERSE") != nullptr;
+
+    if (reverse_slots && !unified_arena) {
+        err = "UEA reverse placement requires unified arena";
+        return false;
+    }
+
     size_t gpu_off = 0;
 
     if (unified_arena) {
@@ -3282,6 +3297,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         CK(cudaMemset(E.expert_arena_d, 0, arena_bytes));
 
         E.expert_arena_bytes = arena_bytes;
+
+        if (reverse_slots)
+            std::fprintf(stderr,
+                "UEA: reversed physical slot placement enabled\n");
 
         std::fprintf(stderr,
             "UEA: unified GPU arena allocated: %.2f MiB\n",
@@ -3320,9 +3339,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 CK(cudaMemset(L.blobs, 0, bytes));
             }
 
-            CK(cudaMemcpy(L.blobs, L.hblobs,
-                          L.stride * (size_t) S,
-                          cudaMemcpyHostToDevice));
+            if (!reverse_slots)
+                CK(cudaMemcpy(L.blobs, L.hblobs,
+                              L.stride * (size_t) S,
+                              cudaMemcpyHostToDevice));
         }
         Engine::Hy& H = E.hy[li];
         H.slot_of.assign((size_t) ne, -1);
@@ -3332,12 +3352,25 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             for (int j = 0; j < S; ++j)
                 addresses[(size_t) j] =
                     (unsigned long long)
-                    (L.blobs + (size_t) j * L.stride);
+                    (L.blobs + (size_t)
+                        (reverse_slots ? S - 1 - j : j)
+                        * L.stride);
 
             const size_t address_bytes =
                 addresses.size() * sizeof(unsigned long long);
 
             L.slot_ptr_h = addresses;
+
+            if (reverse_slots) {
+                for (int j = 0; j < S; ++j) {
+                    CK(cudaMemcpy(
+                        reinterpret_cast<uint8_t*>(
+                            addresses[(size_t) j]),
+                        L.hblobs + (size_t) j * L.stride,
+                        L.stride,
+                        cudaMemcpyHostToDevice));
+                }
+            }
 
             CK(cudaMalloc(&L.slot_ptr_d, address_bytes));
             CK(cudaMemcpy(L.slot_ptr_d, addresses.data(),
