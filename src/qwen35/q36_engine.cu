@@ -861,6 +861,7 @@ struct Layer {
     Mat sh_gate, sh_up, sh_down;
     const float* sh_gate_inp = nullptr;   // [N]
     K::NativeExpertLayout L;
+    std::vector<unsigned long long> slot_ptr_h;
     unsigned long long* slot_ptr_d = nullptr;
     uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
     size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kMmqTail zero bytes
@@ -2379,6 +2380,16 @@ struct Engine {
     }
 
     // ---- the hybrid mode
+    static uint8_t* expert_slot_address(
+        const Layer& L, size_t slot) {
+
+        if (!L.slot_ptr_h.empty())
+            return reinterpret_cast<uint8_t*>(
+                L.slot_ptr_h.at(slot));
+
+        return L.blobs + slot * L.stride;
+    }
+
     const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
 
     /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
@@ -2411,7 +2422,7 @@ struct Engine {
                     while (y < ne && H.slot_of[(size_t) y] < 0) ++y;
                 const size_t n = (size_t) (y - x) * L.stride;
                 if (dev)
-                    CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, L.blobs + (size_t) H.slot_of[(size_t) x] * L.stride,
+                    CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, expert_slot_address(L, (size_t) H.slot_of[(size_t) x]),
                                        n, cudaMemcpyDeviceToDevice, cst));
                 else
                     CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, L.hblobs + (size_t) x * L.stride, n,
@@ -2595,7 +2606,7 @@ struct Engine {
                     H.slot_of[(size_t) y] = -1;
                     H.slot_of[(size_t) x] = s;
                     H.exp_in_slot[(size_t) s] = x;
-                    CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
+                    CK(cudaMemcpyAsync(expert_slot_address(L, (size_t) s), L.hblobs + (size_t) x * L.stride, L.L.bytes,
                                        cudaMemcpyHostToDevice, st));
                     --left;
                     ++hy_swaps;
@@ -3272,6 +3283,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
 
             const size_t address_bytes =
                 addresses.size() * sizeof(unsigned long long);
+
+            L.slot_ptr_h = addresses;
 
             CK(cudaMalloc(&L.slot_ptr_d, address_bytes));
             CK(cudaMemcpy(L.slot_ptr_d, addresses.data(),
