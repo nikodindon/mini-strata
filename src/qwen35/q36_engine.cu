@@ -1576,7 +1576,8 @@ struct Engine {
     enum KvMode {
         KV_FP32,
         KV_FP16,
-        KV_INT8
+        KV_INT8,
+        KV_Q4
     };
 
     KvMode kv_mode = [] {
@@ -1595,6 +1596,10 @@ struct Engine {
         if (mode == "fp16" || mode == "f16")
             return KV_FP16;
 
+        if (mode == "q4" || mode == "q4_0" ||
+            mode == "fp4")
+            return KV_Q4;
+
         if (mode == "int8" || mode == "q8" ||
             mode == "q8_0" || mode == "fp8")
             return KV_INT8;
@@ -1607,17 +1612,21 @@ struct Engine {
     const char* kv_name() const {
         if (kv_mode == KV_FP32) return "fp32";
         if (kv_mode == KV_FP16) return "fp16";
+        if (kv_mode == KV_Q4) return "q4_0";
         return "int8";
     }
 
     size_t kv_row_bytes(size_t hd) const {
         if (kv_mode == KV_FP32) return hd * 4;
         if (kv_mode == KV_FP16) return hd * 2;
+        if (kv_mode == KV_Q4) return hd / 2;
         return hd;
     }
 
     size_t kv_scale_bytes(size_t hd) const {
-        (void) hd;
+        if (kv_mode == KV_Q4)
+            return (hd / 32) * sizeof(__half);
+
         return kv_mode == KV_INT8 ? sizeof(float) : 0;
     }
 
@@ -2789,7 +2798,20 @@ struct Engine {
                 rs.ksc = d_ksc_tab + li * n_sess;
                 rs.vsc = d_vsc_tab + li * n_sess;
             }
-            if (kv_mode == KV_INT8) {
+            if (kv_mode == KV_Q4) {
+                k_attn_prep_q4<<<
+                    dim3(H + HKV, T),
+                    kThreads, 0, st>>>(
+                        qg, kx, vx,
+                        L.q_norm, L.k_norm, q, gate,
+                        rows_mode ? nullptr : (int8_t*) kc[li],
+                        rows_mode ? nullptr : (int8_t*) vc[li],
+                        rows_mode ? nullptr : (__half*) ksc[li],
+                        rows_mode ? nullptr : (__half*) vsc[li],
+                        H, HKV, HD, m->n_rot, dpos, ctx,
+                        m->rope_base, m->eps, d_delta,
+                        mtab_now, rs);
+            } else if (kv_mode == KV_INT8) {
                 k_attn_prep_q8<<<
                     dim3(H + HKV, T),
                     kThreads, 0, st>>>(
@@ -2827,7 +2849,16 @@ struct Engine {
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                if (kv_mode == KV_INT8) {
+                if (kv_mode == KV_Q4) {
+                    k_kv_q4_f16<<<
+                        dim3((unsigned) (HKV * P)),
+                        256, 0, st>>>(
+                            (int8_t*) kc[li],
+                            (int8_t*) vc[li],
+                            (__half*) ksc[li],
+                            (__half*) vsc[li],
+                            k16, v16, ctx, P, HD, HKV);
+                } else if (kv_mode == KV_INT8) {
                     k_kv_i8_f16<<<
                         grid1((int64_t) HKV * P * HD),
                         kThreads, 0, st>>>(
@@ -2893,7 +2924,23 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    if (kv_mode == KV_INT8) {
+                    if (kv_mode == KV_Q4) {
+                        k_attn_part4<<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const int8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const int8_t*) vc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) ksc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) vsc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                    } else if (kv_mode == KV_INT8) {
                         k_attn_part8<<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
@@ -5441,10 +5488,11 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
-    if (std::string(E.kv_name()) == "int8" &&
+    if ((std::string(E.kv_name()) == "int8" ||
+         std::string(E.kv_name()) == "q4_0") &&
         m.g.head_dim != 256) {
         std::fprintf(stderr,
-            "INT8 KV requires head_dim=256\n");
+            "Quantized KV requires head_dim=256\n");
         return 1;
     }
 
