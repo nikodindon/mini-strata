@@ -1306,6 +1306,12 @@ struct Engine {
             dalloc_t<__half>(elems));
     }
 
+    bool split_prefill_att = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_SPLIT_PREFILL_ATT");
+        return v && std::atoi(v) == 1;
+    }();
+
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
@@ -1601,12 +1607,31 @@ struct Engine {
             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
             std::exit(1);
         }
-        att_s = dalloc(kAttScoreFloats);
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
-        att_p16 = dalloc_t<__half>(kAttScoreFloats);
-        k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
-        v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
-        q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+
+        if (!split_prefill_att) {
+            att_s = dalloc(kAttScoreFloats);
+            att_p16 = dalloc_t<__half>(kAttScoreFloats);
+            k16 = dalloc_t<__half>(
+                (size_t) g.n_head_kv * ctx * g.head_dim);
+            v16 = dalloc_t<__half>(
+                (size_t) g.n_head_kv * ctx * g.head_dim);
+            q16 = dalloc_t<__half>(
+                T * g.n_head * g.head_dim);
+        } else {
+            const size_t avoided =
+                kAttScoreFloats * 6 +
+                (size_t) g.n_head_kv * ctx *
+                    g.head_dim * 4 +
+                T * g.n_head * g.head_dim * 2;
+
+            kAttScoreFloats = 0;
+
+            std::fprintf(stderr,
+                "KV: Split-K prefill enabled, "
+                "%.3f MiB initial scratch allocations avoided\n",
+                (double) avoided / (1 << 20));
+        }
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -1835,10 +1860,30 @@ struct Engine {
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
         CK(cudaHostAlloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
         n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
+        int split_rows = 64;
+
+        if (const char* v =
+                std::getenv("STRATA_Q36_SPLIT_ATT_ROWS")) {
+            split_rows = std::max(
+                1, std::min(64, std::atoi(v)));
+        }
+
+        att_rows = (int) (
+            g.n_head *
+            std::min<int64_t>((int64_t) T, split_rows));   // 64 query tokens per attention batch
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
+
+        std::fprintf(stderr,
+            "KV: Split-K query_tokens=%d, "
+            "heads=%d, chunks=%d, scratch=%.3f MiB\n",
+            (int) (att_rows / g.n_head),
+            (int) g.n_head,
+            n_chunk,
+            (double) ((size_t) att_rows * n_chunk *
+                (g.head_dim + 2) * sizeof(float))
+                / (1 << 20));
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -1878,7 +1923,8 @@ struct Engine {
                 std::exit(1);
             }
             if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
-                const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
+                const size_t shared_tok = split_prefill_att ? 0 :
+                    (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
                 const size_t kv_tok = ((size_t) g.n_head_kv * g.head_dim * 2 * kv_elem_bytes()) * n_attn;
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
@@ -2383,7 +2429,7 @@ struct Engine {
                                                               rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs);
             }
-            if (T > kGemmT) {
+            if (T > kGemmT && !split_prefill_att) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
@@ -3204,6 +3250,7 @@ struct Engine {
     }
 
     void shrink_att(size_t floats) {
+        if (split_prefill_att) return;
         CK(cudaDeviceSynchronize());
         CK(cudaFree(att_s));
         CK(cudaFree(att_p16));
@@ -4994,7 +5041,7 @@ int strata::qwen35::run(int argc, char** argv) {
             ctx, n_attn,
             (double) bytes / (1 << 20));
     }
-    if (std::getenv("STRATA_Q36_LOW_VRAM") != nullptr) {
+    if (std::getenv("STRATA_Q36_LOW_VRAM") != nullptr && !E.split_prefill_att) {
         int score_m = 2;
         if (const char* v = std::getenv("STRATA_Q36_ATT_SCORE_M")) {
             score_m = std::max(1, std::min(16, std::atoi(v)));
