@@ -1332,6 +1332,13 @@ struct Engine {
     uint8_t* expert_arena_d = nullptr;
     size_t expert_arena_bytes = 0;
 
+    int reclaim_extra_slots = 0;
+    int reclaim_base_slots = 0;
+    size_t reclaim_stage_bytes = 0;
+    bool reclaim_active = false;
+
+    long long reclaim_transitions = 0;
+
     int stage_buffers = [] {
         const char* v = std::getenv(
             "STRATA_Q36_STAGE_BUFFERS");
@@ -2396,7 +2403,167 @@ struct Engine {
     const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
 
     /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
+    void reclaim_decode_slots() {
+        if (!reclaim_extra_slots || reclaim_active || warming)
+            return;
+
+        if (!stage[0]) {
+            std::fprintf(stderr,
+                "UEA: missing reclaim staging buffer\n");
+            std::exit(1);
+        }
+
+        CK(cudaDeviceSynchronize());
+
+        const int ne = (int) m->g.n_expert;
+        size_t off = 0;
+
+        // Validate every layer before modifying anything.
+        for (size_t li = 0; li < m->layers.size(); ++li) {
+            const Layer& L = m->layers[li];
+            if (L.n_slots != reclaim_base_slots ||
+                L.slot_ptr_h.size() !=
+                    (size_t) reclaim_base_slots ||
+                !L.slot_ptr_d) {
+                std::fprintf(stderr,
+                    "UEA: inconsistent base slot state\n");
+                std::exit(1);
+            }
+
+            const size_t pitch =
+                (L.stride + kMmqTail + 255)
+                & ~(size_t) 255;
+
+            off += pitch * (size_t) reclaim_extra_slots;
+        }
+
+        if (off > reclaim_stage_bytes) {
+            std::fprintf(stderr,
+                "UEA: reclaim capacity exceeded\n");
+            std::exit(1);
+        }
+
+        off = 0;
+
+        for (size_t li = 0; li < m->layers.size(); ++li) {
+            Layer& L = const_cast<Layer&>(m->layers[li]);
+            Hy& H = hy[li];
+
+            std::vector<int> candidates;
+
+            for (int x = 0; x < ne; ++x)
+                if (H.slot_of[(size_t) x] < 0)
+                    candidates.push_back(x);
+
+            std::sort(candidates.begin(), candidates.end(),
+                [&](int a, int b) {
+                    const double sa = H.score[(size_t) a];
+                    const double sb = H.score[(size_t) b];
+                    return sa == sb ? a < b : sa > sb;
+                });
+
+            const size_t pitch =
+                (L.stride + kMmqTail + 255)
+                & ~(size_t) 255;
+
+            for (int j = 0; j < reclaim_extra_slots; ++j) {
+                const int x = candidates.at((size_t) j);
+                const int slot = reclaim_base_slots + j;
+
+                uint8_t* dst = stage[0] + off;
+
+                CK(cudaMemset(dst, 0, pitch));
+                CK(cudaMemcpy(dst,
+                    L.hblobs + (size_t) x * L.stride,
+                    L.stride, cudaMemcpyHostToDevice));
+
+                L.slot_ptr_h.push_back(
+                    (unsigned long long) dst);
+
+                H.exp_in_slot.push_back(x);
+                H.slot_of[(size_t) x] = slot;
+
+                off += pitch;
+            }
+
+            L.n_slots =
+                reclaim_base_slots + reclaim_extra_slots;
+
+            CK(cudaMemcpy(L.slot_ptr_d,
+                L.slot_ptr_h.data(),
+                L.slot_ptr_h.size() *
+                    sizeof(unsigned long long),
+                cudaMemcpyHostToDevice));
+
+            CK(cudaMemcpy(H.slot_of_d,
+                H.slot_of.data(), (size_t) ne * 4,
+                cudaMemcpyHostToDevice));
+        }
+
+        CK(cudaDeviceSynchronize());
+
+        reclaim_active = true;
+        ++reclaim_transitions;
+
+        std::fprintf(stderr,
+            "UEA: DECODE reclaim active: %d slots/layer, "
+            "%.2f MiB, transition %lld\n",
+            reclaim_base_slots + reclaim_extra_slots,
+            (double) off / (1 << 20),
+            reclaim_transitions);
+    }
+
+    // 5. Restore the original staging buffer before prefill.
+
+    void restore_prefill_staging() {
+        if (!reclaim_active)
+            return;
+
+        CK(cudaDeviceSynchronize());
+
+        const int ne = (int) m->g.n_expert;
+
+        for (size_t li = 0; li < m->layers.size(); ++li) {
+            Layer& L = const_cast<Layer&>(m->layers[li]);
+            Hy& H = hy[li];
+
+            for (int j = reclaim_base_slots;
+                 j < L.n_slots; ++j) {
+
+                const int x =
+                    H.exp_in_slot.at((size_t) j);
+
+                H.slot_of[(size_t) x] = -1;
+            }
+
+            L.n_slots = reclaim_base_slots;
+
+            H.exp_in_slot.resize(
+                (size_t) reclaim_base_slots);
+
+            L.slot_ptr_h.resize(
+                (size_t) reclaim_base_slots);
+
+            CK(cudaMemcpy(H.slot_of_d,
+                H.slot_of.data(), (size_t) ne * 4,
+                cudaMemcpyHostToDevice));
+        }
+
+        // Restore MMQ padding, including the tail.
+        CK(cudaMemset(stage[0], 0, reclaim_stage_bytes));
+        CK(cudaDeviceSynchronize());
+
+        reclaim_active = false;
+        ++reclaim_transitions;
+
+        std::fprintf(stderr,
+            "UEA: PREFILL staging restored: %d slots/layer, "
+            "transition %lld\n",
+            reclaim_base_slots, reclaim_transitions);
+    }
+
     void stream_begin(const std::vector<int>& seq) {
+        restore_prefill_staging();
         stream_seq = seq;
         stream_pos = 0;
         for (int i = 0; i < stage_buffers && i < (int) seq.size(); ++i) stream_kick(i);
@@ -2751,6 +2918,10 @@ struct Engine {
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
+        if (n > 1)
+            restore_prefill_staging();
+        else if (n == 1)
+            reclaim_decode_slots();
         const int N = (int) m->g.n_embd;
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
             if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
@@ -3283,6 +3454,50 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         return false;
     }
 
+    if (const char* v =
+            std::getenv("STRATA_Q36_RECLAIM_SLOTS")) {
+        E.reclaim_extra_slots =
+            std::max(0, std::min(32, std::atoi(v)));
+    }
+
+    if (E.reclaim_extra_slots > 0) {
+        if (!unified_arena || E.stage_buffers != 1
+            || !staging || !E.main_hybrid
+            || m.has_mtp || E.use_graph
+            || S <= 0
+            || S + E.reclaim_extra_slots > ne) {
+            err = "UEA reclaim requires single staging, "
+                  "unified arena, hybrid mode and no MTP";
+            return false;
+        }
+
+        E.reclaim_base_slots = S;
+        E.reclaim_stage_bytes = max_layer + kMmqTail;
+
+        size_t required = 0;
+
+        for (Layer* L : all) {
+            const size_t pitch =
+                (L->stride + kMmqTail + 255)
+                & ~(size_t) 255;
+
+            required += pitch *
+                (size_t) E.reclaim_extra_slots;
+        }
+
+        if (required > E.reclaim_stage_bytes) {
+            err = "UEA reclaim slots exceed staging capacity";
+            return false;
+        }
+
+        std::fprintf(stderr,
+            "UEA: reclaim configured: %d -> %d slots, "
+            "%.2f MiB borrowed from %.2f MiB staging\n",
+            S, S + E.reclaim_extra_slots,
+            (double) required / (1 << 20),
+            (double) E.reclaim_stage_bytes / (1 << 20));
+    }
+
     size_t gpu_off = 0;
 
     if (unified_arena) {
@@ -3379,7 +3594,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 }
             }
 
-            CK(cudaMalloc(&L.slot_ptr_d, address_bytes));
+            CK(cudaMalloc(&L.slot_ptr_d,
+                address_bytes +
+                (size_t) E.reclaim_extra_slots *
+                sizeof(unsigned long long)));
             CK(cudaMemcpy(L.slot_ptr_d, addresses.data(),
                           address_bytes, cudaMemcpyHostToDevice));
         }
