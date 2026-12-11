@@ -1329,6 +1329,9 @@ struct Engine {
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
     cudaEvent_t ev_route = nullptr;
+    uint8_t* expert_arena_d = nullptr;
+    size_t expert_arena_bytes = 0;
+
     int stage_buffers = [] {
         const char* v = std::getenv(
             "STRATA_Q36_STAGE_BUFFERS");
@@ -3220,6 +3223,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         // sessions and the context left: said with the numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
         const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
         size_t need = staging + Tn * Kn * Nn * 4 + Tn * Kn * 4;
+
+        if (S > 0 && !mtp_only
+            && std::getenv("STRATA_Q36_UEA")
+            && std::getenv("STRATA_Q36_UEA_ARENA")) {
+            for (Layer* L : all) {
+                const size_t bytes =
+                    L->stride * (size_t) S + kMmqTail;
+                need += ((bytes + 255) & ~(size_t) 255) - bytes;
+                need += (size_t) S * sizeof(unsigned long long);
+            }
+        }
         for (Layer* L : all) {
             if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kMmqTail;
             else need += (S > 0 ? (size_t) S * L->stride + kMmqTail : 0);
@@ -3246,6 +3260,34 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
     }
+    const bool unified_arena =
+        S > 0 && !mtp_only
+        && std::getenv("STRATA_Q36_UEA")
+        && std::getenv("STRATA_Q36_UEA_ARENA");
+
+    size_t gpu_off = 0;
+
+    if (unified_arena) {
+        size_t arena_bytes = 0;
+
+        for (Layer* L : all) {
+            const size_t bytes =
+                L->stride * (size_t) S + kMmqTail;
+
+            arena_bytes +=
+                (bytes + 255) & ~(size_t) 255;
+        }
+
+        CK(cudaMalloc(&E.expert_arena_d, arena_bytes));
+        CK(cudaMemset(E.expert_arena_d, 0, arena_bytes));
+
+        E.expert_arena_bytes = arena_bytes;
+
+        std::fprintf(stderr,
+            "UEA: unified GPU arena allocated: %.2f MiB\n",
+            (double) arena_bytes / (1 << 20));
+    }
+
     size_t off = 0;
     E.hy.resize(all.size());
     for (size_t li = 0; li < all.size(); ++li) {
@@ -3267,9 +3309,20 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
         L.n_slots = S;
         if (S > 0) {
-            CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
-            CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
+            const size_t bytes =
+                L.stride * (size_t) S + kMmqTail;
+
+            if (unified_arena) {
+                L.blobs = E.expert_arena_d + gpu_off;
+                gpu_off += (bytes + 255) & ~(size_t) 255;
+            } else {
+                CK(cudaMalloc(&L.blobs, bytes));
+                CK(cudaMemset(L.blobs, 0, bytes));
+            }
+
+            CK(cudaMemcpy(L.blobs, L.hblobs,
+                          L.stride * (size_t) S,
+                          cudaMemcpyHostToDevice));
         }
         Engine::Hy& H = E.hy[li];
         H.slot_of.assign((size_t) ne, -1);
@@ -3328,6 +3381,12 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             CK(cudaEventRecord(E.ev_used[b], E.st));
         }
     }
+    if (unified_arena &&
+        gpu_off != E.expert_arena_bytes) {
+        err = "UEA: GPU arena size mismatch";
+        return false;
+    }
+
     E.pool = std::make_unique<C::ExpertPool>(threads);
     CK(cudaDeviceSynchronize());
     if (mtp_only)
