@@ -1689,6 +1689,40 @@ struct Engine {
         }
 
         CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
+
+        if (reclaim_multi && reclaim_tails &&
+            std::getenv("STRATA_Q36_RECLAIM_ESCR")) {
+
+            const size_t keep_rows =
+                std::min(T, (size_t) std::max(kVerify, kGemmT));
+
+            const size_t total_bytes =
+                K::native_expert_scratch_bytes(
+                    (int64_t) (T * Kp),
+                    (int64_t) FF);
+
+            const size_t keep_bytes =
+                (K::native_expert_scratch_bytes(
+                    (int64_t) (keep_rows * Kp),
+                    (int64_t) FF) + 255) & ~(size_t) 255;
+
+            if (total_bytes > keep_bytes) {
+                reclaim_regions.push_back({
+                    (uint8_t*) escr + keep_bytes,
+                    total_bytes - keep_bytes,
+                    "escr_tail"
+                });
+
+                std::fprintf(stderr,
+                    "MEMORY: native scratch total=%.3f MiB, "
+                    "reserved=%.3f MiB, "
+                    "reclaimable=%.3f MiB\n",
+                    (double) total_bytes / (1 << 20),
+                    (double) keep_bytes / (1 << 20),
+                    (double) (total_bytes - keep_bytes)
+                        / (1 << 20));
+            }
+        }
         ids = dalloc_t<int32_t>(T * Kp);
         grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
         grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
