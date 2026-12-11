@@ -1327,6 +1327,7 @@ struct Engine {
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
 #endif
     float *h_h = nullptr, *cpu_out = nullptr, *ecpu = nullptr;
+    size_t hybrid_buffer_rows = 0;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
     cudaEvent_t ev_route = nullptr;
@@ -1603,6 +1604,14 @@ struct Engine {
                 take(m->mtp);
                 big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
             }
+            if (std::getenv("STRATA_Q36_MEM_AUDIT")) {
+                std::fprintf(stderr,
+                    "MEMORY: GEMM scratch=%.3f MiB, "
+                    "workspace=32.000 MiB, total=%.3f MiB\n",
+                    (double) big * 2 / (1 << 20),
+                    32.0 + (double) big * 2 / (1 << 20));
+            }
+
             if (!gemm.init(st, big, gerr)) {
                 std::fprintf(stderr, "strata-q36: prompt GEMM: %s\n", gerr.c_str());
                 std::exit(1);
@@ -2238,6 +2247,15 @@ struct Engine {
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
         if (hy_rows) {
+            if (hybrid_buffer_rows &&
+                (size_t) T > hybrid_buffer_rows) {
+                std::fprintf(stderr,
+                    "UEA: hybrid buffer overflow prevented: "
+                    "%d rows, capacity %zu\n",
+                    T, hybrid_buffer_rows);
+                std::exit(1);
+            }
+
             moe_hybrid_gpu(L, li, T);
         } else if (T > kGemmT && use_pf) {
             // a prompt chunk: each expert's weights read once for all its rows, on Strata's fused int8 kernels where they
@@ -3685,18 +3703,40 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
     CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
+    const bool compact_hybrid =
+        std::getenv("STRATA_Q36_COMPACT_HYBRID") != nullptr
+        && E.main_hybrid
+        && !m.has_mtp;
+
+    const size_t Th = compact_hybrid
+        ? std::min(T, (size_t) std::max(1, E.hybrid_t))
+        : T;
+
+    E.hybrid_buffer_rows = Th;
+
+    CK(cudaHostAlloc((void**) &E.cpu_out,
+        Th * Kp * N * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
-    CK(cudaMalloc(&E.ecpu, T * Kp * N * 4));
-    CK(cudaMalloc(&E.d_miss, T * Kp * 4));
+    CK(cudaMalloc(&E.ecpu, Th * Kp * N * 4));
+    CK(cudaMalloc(&E.d_miss, Th * Kp * 4));
+
+    if (compact_hybrid) {
+        const size_t saved =
+            (T - Th) * Kp * (N * 4 + 4);
+
+        std::fprintf(stderr,
+            "UEA: compact hybrid buffers: %zu -> %zu rows, "
+            "%.3f MiB VRAM saved\n",
+            T, Th, (double) saved / (1 << 20));
+    }
 
     if (std::getenv("STRATA_Q36_MEM_AUDIT")) {
         std::fprintf(stderr,
             "MEMORY: ecpu=%.3f MiB, d_miss=%.3f MiB\n",
-            (double) (T * Kp * N * 4) / (1 << 20),
-            (double) (T * Kp * 4) / (1 << 20));
+            (double) (Th * Kp * N * 4) / (1 << 20),
+            (double) (Th * Kp * 4) / (1 << 20));
 
         std::fprintf(stderr,
             "MEMORY: hybrid_t=%d, tmax=%d\n",
