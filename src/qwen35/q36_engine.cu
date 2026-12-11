@@ -2407,6 +2407,9 @@ struct Engine {
         if (!reclaim_extra_slots || reclaim_active || warming)
             return;
 
+        const auto reclaim_t0 =
+            std::chrono::steady_clock::now();
+
         if (!stage[0]) {
             std::fprintf(stderr,
                 "UEA: missing reclaim staging buffer\n");
@@ -2506,6 +2509,10 @@ struct Engine {
         ++reclaim_transitions;
 
         std::fprintf(stderr,
+            "UEA: reclaim activation took %.3f ms\n",
+            (double) ms_since(reclaim_t0));
+
+        std::fprintf(stderr,
             "UEA: DECODE reclaim active: %d slots/layer, "
             "%.2f MiB, transition %lld\n",
             reclaim_base_slots + reclaim_extra_slots,
@@ -2518,6 +2525,9 @@ struct Engine {
     void restore_prefill_staging() {
         if (!reclaim_active)
             return;
+
+        const auto restore_t0 =
+            std::chrono::steady_clock::now();
 
         CK(cudaDeviceSynchronize());
 
@@ -2555,6 +2565,10 @@ struct Engine {
 
         reclaim_active = false;
         ++reclaim_transitions;
+
+        std::fprintf(stderr,
+            "UEA: staging restoration took %.3f ms\n",
+            (double) ms_since(restore_t0));
 
         std::fprintf(stderr,
             "UEA: PREFILL staging restored: %d slots/layer, "
