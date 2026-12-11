@@ -2413,7 +2413,10 @@ struct Engine {
         const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
         // fewer than half the experts resident (a 12 GB card): the one whole-layer copy is faster than many small ones
         // (RTX 3060, UD-Q4_K_XL at 37 of 256: pp2048 1970 whole vs 1540 in runs)
-        if (all || 2 * L.n_slots < ne) {
+        const bool force_mixed =
+            std::getenv("STRATA_Q36_STREAM_MIXED") != nullptr;
+
+        if (all || (!force_mixed && 2 * L.n_slots < ne)) {
             CK(cudaMemcpyAsync(stage[b], L.hblobs, L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
         } else {
             for (int x = 0; x < ne;) {
@@ -3301,6 +3304,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (reverse_slots)
             std::fprintf(stderr,
                 "UEA: reversed physical slot placement enabled\n");
+
+        if (std::getenv("STRATA_Q36_STREAM_MIXED"))
+            std::fprintf(stderr,
+                "UEA: forced mixed expert streaming enabled\n");
 
         std::fprintf(stderr,
             "UEA: unified GPU arena allocated: %.2f MiB\n",
