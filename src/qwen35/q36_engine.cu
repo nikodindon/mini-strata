@@ -1299,6 +1299,7 @@ struct Engine {
     struct Hy {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
+        std::vector<double> prefill_score;
         std::vector<uint64_t> stat_counts;
         uint64_t stat_hits = 0;
         uint64_t stat_misses = 0;
@@ -2458,10 +2459,17 @@ struct Engine {
                 if (H.slot_of[(size_t) x] < 0)
                     candidates.push_back(x);
 
+            const bool prompt_seed =
+                std::getenv("STRATA_Q36_RECLAIM_PROMPT_SEED")
+                && H.prefill_score.size() == H.score.size();
+
+            const auto& seed_scores =
+                prompt_seed ? H.prefill_score : H.score;
+
             std::sort(candidates.begin(), candidates.end(),
                 [&](int a, int b) {
-                    const double sa = H.score[(size_t) a];
-                    const double sb = H.score[(size_t) b];
+                    const double sa = seed_scores[(size_t) a];
+                    const double sb = seed_scores[(size_t) b];
                     return sa == sb ? a < b : sa > sb;
                 });
 
@@ -2507,6 +2515,10 @@ struct Engine {
 
         reclaim_active = true;
         ++reclaim_transitions;
+
+        if (std::getenv("STRATA_Q36_RECLAIM_PROMPT_SEED"))
+            std::fprintf(stderr,
+                "UEA: prompt-aware reclaim selection enabled\n");
 
         std::fprintf(stderr,
             "UEA: reclaim activation took %.3f ms\n",
@@ -2832,6 +2844,11 @@ struct Engine {
 
         // Reduce historical routing inertia after prompt placement.
         if (after_prompt) {
+            if (reclaim_extra_slots > 0) {
+                for (Hy& H : hy)
+                    H.prefill_score = H.score;
+            }
+
             if (const char* v = std::getenv("STRATA_Q36_PREFILL_SCORE_SCALE")) {
                 const double scale = std::max(
                     0.0, std::min(1.0, std::atof(v)));
