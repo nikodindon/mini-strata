@@ -674,6 +674,220 @@ __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ks
     v16[o] = __float2half(vb[d]);
 }
 
+// Turbo3 KV port from modern Strata e2999a0.
+
+struct Turbo3Bits {
+    unsigned long long lo;
+    unsigned long long hi;
+};
+
+__device__ __forceinline__
+Turbo3Bits turbo3_acc_q36(
+    float x, int lane, float amax
+) {
+    const float hd =
+        __half2float(
+            __float2half_rn(amax / 0.875f)
+        ) * 0.25f;
+
+    const float t =
+        hd != 0.0f ? x / hd : 0.0f;
+
+    const int q = (int) rintf(t + 3.5f);
+
+    const unsigned long long qc =
+        (unsigned long long)
+        (q < 0 ? 0 : (q > 7 ? 7 : q));
+
+    const int bit = 3 * lane;
+
+    unsigned long long lo = 0;
+    unsigned long long hi = 0;
+
+    if (bit < 64) {
+        lo = qc << bit;
+
+        if (bit > 61)
+            hi = qc >> (64 - bit);
+    } else {
+        hi = qc << (bit - 64);
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        lo |= __shfl_xor_sync(
+            0xffffffffu, lo, o);
+        hi |= __shfl_xor_sync(
+            0xffffffffu, hi, o);
+    }
+
+    return {lo, hi};
+}
+
+
+__device__ __forceinline__ uint8_t turbo3_byte(unsigned long long lo, unsigned long long hi, int j) {
+    return j < 8 ? (uint8_t) (lo >> (8 * j)) : (uint8_t) (hi >> (8 * (j - 8)));
+}
+
+__device__ __forceinline__ int turbo3_code(const uint8_t* qs, int v) {
+    const int bit = 3 * v;
+    int c = qs[bit >> 3] >> (bit & 7);
+    if ((bit & 7) > 5) c |= qs[(bit >> 3) + 1] << (8 - (bit & 7));
+    return c & 7;
+}
+
+__global__ void k_attn_prep_turbo3(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+                                   float* q, float* gate, uint8_t* kc, uint8_t* vc, int H, int HKV,
+                                   int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
+                                   const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
+    __shared__ float sh[kThreads];
+    __shared__ float buf[256], kb[256], vb[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
+    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    if (rs.kc) {
+        kc = (uint8_t*) rs.kc[rs.slot[t]];
+        vc = (uint8_t*) rs.vc[rs.slot[t]];
+    }
+    const bool isq = head < H;
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
+        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else {
+        const int kh = head - H, lane = i & 31;
+        kb[i] = v;
+        vb[i] = vx[((size_t) t * HKV + kh) * HD + i];
+        // rotated like fp4: the query the same way (<Hq,Hk> = <q,k>), the output rotated back on the way out
+        fwht256_row(kb);
+        fwht256_row(vb);
+        const size_t row = ((size_t) kh * ctx + pos) * (size_t) (HD / 32);   // one block per 32 values
+        uint8_t* pk = kc + row * 14;
+        uint8_t* pv = vc + row * 14;
+        const int b = i >> 5;
+        // K first, its stream dropped before V's is built: only one 128-bit accumulator live at a time (STACK 0)
+        {
+            float amax = fabsf(kb[i]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (lane == 0) *(__half*) (pk + b * 14) = __float2half_rn(amax / 0.875f);
+            const Turbo3Bits acc = turbo3_acc_q36(kb[i], lane, amax);
+            const unsigned long long lo = acc.lo, hi = acc.hi;
+            if (lane < 12) pk[b * 14 + 2 + lane] = turbo3_byte(lo, hi, lane);
+        }
+        {
+            float amax = fabsf(vb[i]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (lane == 0) *(__half*) (pv + b * 14) = __float2half_rn(amax / 0.875f);
+            const Turbo3Bits acc = turbo3_acc_q36(vb[i], lane, amax);
+            const unsigned long long lo = acc.lo, hi = acc.hi;
+            if (lane < 12) pv[b * 14 + 2 + lane] = turbo3_byte(lo, hi, lane);
+        }
+    }
+}
+
+__global__ void k_kv_turbo3_f16(const uint8_t* kc, const uint8_t* vc, __half* k16, __half* v16,
+                                int ctx, int P, int HD, int HKV) {
+    __shared__ float kb[256], vb[256];
+    if (HD != 256) return;                       // the rotation is 256 points (the q36 geometry's head_dim)
+    const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
+    const int d = (int) threadIdx.x;
+    const uint8_t* krow = kc + ((size_t) kvh * ctx + (size_t) cell) * (size_t) (HD / 32) * 14;
+    const uint8_t* vrow = vc + ((size_t) kvh * ctx + (size_t) cell) * (size_t) (HD / 32) * 14;
+    const int b = d >> 5;
+    const float sk = __half2float(*(const __half*) (krow + b * 14));
+    const float sv = __half2float(*(const __half*) (vrow + b * 14));
+    kb[d] = (float) (turbo3_code(krow + b * 14 + 2, d & 31) - 3.5f) * 0.25f * sk;
+    vb[d] = (float) (turbo3_code(vrow + b * 14 + 2, d & 31) - 3.5f) * 0.25f * sv;
+    fwht256_row(kb);
+    fwht256_row(vb);
+    const int64_t o = ((int64_t) kvh * P + cell) * HD + d;
+    k16[o] = __float2half(kb[d]);
+    v16[o] = __float2half(vb[d]);
+}
+
+__global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint8_t* vc,
+                                   const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                                   float* pacc, float* pm, float* pl, RowSel rs) {
+    constexpr int HD = 256;
+    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
+    const int c = blockIdx.x, row = blockIdx.y;
+    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    if (rs.kc) {
+        kc = (const uint8_t*) rs.kc[rs.slot[t]];
+        vc = (const uint8_t*) rs.vc[rs.slot[t]];
+    }
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+    const int j = threadIdx.x;
+    qs[j] = q[((size_t) t * H + h) * HD + j];
+    __syncthreads();
+    fwht256_row(qs);   // the query into the Hadamard basis too: <Hq, Hk> = <q, k>, so the scores are unchanged
+    const int p = p0 + j;
+    float s = -INFINITY;
+    if (p < npos) {
+        const uint8_t* kp = kc + ((size_t) kvh * ctx + p) * (size_t) (HD / 32) * 14;
+        float a = 0.f;
+        for (int b = 0; b < HD / 32; ++b) {
+            const uint8_t* blk = kp + b * 14;
+            const float bs = __half2float(*(const __half*) blk);
+            const uint8_t* qs3 = blk + 2;
+            float part = 0.f;
+            for (int v = 0; v < 32; ++v)
+                part += qs[b * 32 + v] * ((float) turbo3_code(qs3, v) - 3.5f) * 0.25f;
+            a += part * bs;   // jede Block-Teilsumme traegt ihren eigenen Scale - nie die kumulierte Summe
+        }
+        s = a * scale;
+    }
+    const float m = block_max(s, sh);
+    const float e = p < npos ? expf(s - m) : 0.f;
+    sc[j] = e;
+    const float l = block_sum(e, sh);
+    const int n = min(kChunkCells, npos - p0);
+    float acc = 0.f;
+    const uint8_t* vp = vc + ((size_t) kvh * ctx + p0) * (size_t) (HD / 32) * 14;
+    // value j lives in block j >> 5 of a 14-byte-block row (scale inline per block): byte AND scale
+    // must come from that block.  A flat (3*j)/8 walk reads the next block's scale byte as code -
+    // every value past 31 was wrong until 04.12 (the parity script did not cover the V side).
+    const int vb = j >> 5, vbit = 3 * (j & 31);
+    const int byte = vb * 14 + 2 + (vbit >> 3), shift = vbit & 7;
+    for (int k = 0; k < n; ++k) {
+        const uint8_t* blk = vp + (size_t) k * (HD / 32) * 14;
+        int code = blk[byte] >> shift;
+        if (shift > 5) code |= blk[byte + 1] << (8 - shift);
+        code &= 7;
+        const float vs = __half2float(*(const __half*) (blk + vb * 14));
+        acc += sc[k] * vs * ((float) code - 3.5f) * 0.25f;
+    }
+    ob[j] = acc;
+    fwht256_row(ob);   // back out of the Hadamard basis: the output is a mix of rotated V and H is its own inverse
+    const size_t o = (size_t) row * n_chunk + c;
+    pacc[o * HD + j] = ob[j];
+    if (j == 0) {
+        pm[o] = m;
+        pl[o] = l;
+    }
+}
+
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
@@ -1577,7 +1791,8 @@ struct Engine {
         KV_FP32,
         KV_FP16,
         KV_INT8,
-        KV_Q4
+        KV_Q4,
+        KV_TURBO3
     };
 
     KvMode kv_mode = [] {
@@ -1596,6 +1811,9 @@ struct Engine {
         if (mode == "fp16" || mode == "f16")
             return KV_FP16;
 
+        if (mode == "turbo3")
+            return KV_TURBO3;
+
         if (mode == "q4" || mode == "q4_0" ||
             mode == "fp4")
             return KV_Q4;
@@ -1612,6 +1830,7 @@ struct Engine {
     const char* kv_name() const {
         if (kv_mode == KV_FP32) return "fp32";
         if (kv_mode == KV_FP16) return "fp16";
+        if (kv_mode == KV_TURBO3) return "turbo3";
         if (kv_mode == KV_Q4) return "q4_0";
         return "int8";
     }
@@ -1619,6 +1838,9 @@ struct Engine {
     size_t kv_row_bytes(size_t hd) const {
         if (kv_mode == KV_FP32) return hd * 4;
         if (kv_mode == KV_FP16) return hd * 2;
+        if (kv_mode == KV_TURBO3)
+            return (hd / 32) * 14;
+
         if (kv_mode == KV_Q4) return hd / 2;
         return hd;
     }
@@ -2798,7 +3020,18 @@ struct Engine {
                 rs.ksc = d_ksc_tab + li * n_sess;
                 rs.vsc = d_vsc_tab + li * n_sess;
             }
-            if (kv_mode == KV_Q4) {
+            if (kv_mode == KV_TURBO3) {
+                k_attn_prep_turbo3<<<
+                    dim3(H + HKV, T),
+                    kThreads, 0, st>>>(
+                        qg, kx, vx,
+                        L.q_norm, L.k_norm, q, gate,
+                        rows_mode ? nullptr : (uint8_t*) kc[li],
+                        rows_mode ? nullptr : (uint8_t*) vc[li],
+                        H, HKV, HD, m->n_rot, dpos, ctx,
+                        m->rope_base, m->eps, d_delta,
+                        mtab_now, rs);
+            } else if (kv_mode == KV_Q4) {
                 k_attn_prep_q4<<<
                     dim3(H + HKV, T),
                     kThreads, 0, st>>>(
@@ -2849,7 +3082,14 @@ struct Engine {
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                if (kv_mode == KV_Q4) {
+                if (kv_mode == KV_TURBO3) {
+                    k_kv_turbo3_f16<<<
+                        dim3((unsigned) (HKV * P)),
+                        256, 0, st>>>(
+                            (uint8_t*) kc[li],
+                            (uint8_t*) vc[li],
+                            k16, v16, ctx, P, HD, HKV);
+                } else if (kv_mode == KV_Q4) {
                     k_kv_q4_f16<<<
                         dim3((unsigned) (HKV * P)),
                         256, 0, st>>>(
@@ -2924,7 +3164,19 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    if (kv_mode == KV_Q4) {
+                    if (kv_mode == KV_TURBO3) {
+                        k_attn_part_turbo3<<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                    } else if (kv_mode == KV_Q4) {
                         k_attn_part4<<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
@@ -5489,7 +5741,8 @@ int strata::qwen35::run(int argc, char** argv) {
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
     if ((std::string(E.kv_name()) == "int8" ||
-         std::string(E.kv_name()) == "q4_0") &&
+         std::string(E.kv_name()) == "q4_0" ||
+         std::string(E.kv_name()) == "turbo3") &&
         m.g.head_dim != 256) {
         std::fprintf(stderr,
             "Quantized KV requires head_dim=256\n");
