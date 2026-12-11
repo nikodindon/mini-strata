@@ -399,7 +399,9 @@ __global__ void k_group(const int32_t* ids, int n_ent, int K_, int n_expert, con
 /// k_group for the hybrid mode: only the entries whose expert has a VRAM slot (slot_of[x] >= 0) are grouped, each
 /// group's blob at blobs + slot * blob; the others are the CPU pool's (their rows come from k_merge_cpu).  One block.
 __global__ void k_group_hy(const int32_t* ids, int n_ent, int K_, int n_expert, const int32_t* slot_of,
-                           const uint8_t* blobs, unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start,
+                           const uint8_t* blobs, unsigned long long blob,
+                           const unsigned long long* slot_ptr,
+                           unsigned long long* grp_ptr, int32_t* grp_start,
                            int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok) {
     __shared__ int cnt[512], off[512];
     for (int x = threadIdx.x; x < n_expert; x += blockDim.x) cnt[x] = 0;
@@ -412,7 +414,9 @@ __global__ void k_group_hy(const int32_t* ids, int n_ent, int K_, int n_expert, 
         for (int x = 0; x < n_expert; ++x) {
             off[x] = pos;
             if (cnt[x] == 0) continue;
-            grp_ptr[g] = (unsigned long long) (blobs + (size_t) slot_of[x] * blob);
+            grp_ptr[g] = slot_ptr
+                ? slot_ptr[slot_of[x]]
+                : (unsigned long long) (blobs + (size_t) slot_of[x] * blob);
             grp_start[g] = pos;
             pos += cnt[x];
             ++g;
@@ -857,6 +861,7 @@ struct Layer {
     Mat sh_gate, sh_up, sh_down;
     const float* sh_gate_inp = nullptr;   // [N]
     K::NativeExpertLayout L;
+    unsigned long long* slot_ptr_d = nullptr;
     uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
     size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kMmqTail zero bytes
                                 // (hybrid mode: n_slots slots, see place_experts)
@@ -1915,7 +1920,9 @@ struct Engine {
         const int Kp = (int) m->top_k, n_ent = T * Kp;
         const uint8_t* bl = wb ? wb : L.blobs;
         if (slot_of)
-            k_group_hy<<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, slot_of, bl, L.stride, o_ptr, o_start,
+            k_group_hy<<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, slot_of, bl, L.stride,
+                                               wb && wb != L.blobs ? nullptr : L.slot_ptr_d,
+                                               o_ptr, o_start,
                                                o_ng, o_dst, o_tok);
         else
             k_group<<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, bl, L.stride, o_ptr, o_start, o_ng, o_dst,
@@ -1966,10 +1973,10 @@ struct Engine {
         grouped_by_route = false;
         if (!fast_k || T > 8 || m->g.n_expert != 256 || Kp != 8) return false;
         if (slot_of)
-            q36k::k_route_group<true><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride, grp_ptr,
+            q36k::k_route_group<true><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride, L.slot_ptr_d, grp_ptr,
                                                                  grp_start, n_groups, ent_dst, ent_tok);
         else
-            q36k::k_route_group<false><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, nullptr, L.blobs, L.stride, grp_ptr,
+            q36k::k_route_group<false><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, nullptr, L.blobs, L.stride, nullptr, grp_ptr,
                                                                   grp_start, n_groups, ent_dst, ent_tok);
         grouped_by_route = true;
         if (verify_k) {
@@ -1993,10 +2000,12 @@ struct Engine {
         const int Kp = (int) m->top_k, n_ent = T * Kp;
         if (fast_k && n_ent <= 64) {
             if (slot_of)
-                q36k::k_group_small<true><<<1, 64, 0, st>>>(ids, n_ent, Kp, slot_of, wb ? wb : L.blobs, L.stride, grp_ptr, grp_start,
+                q36k::k_group_small<true><<<1, 64, 0, st>>>(ids, n_ent, Kp, slot_of, wb ? wb : L.blobs, L.stride,
+                                                            wb && wb != L.blobs ? nullptr : L.slot_ptr_d,
+                                                            grp_ptr, grp_start,
                                                             n_groups, ent_dst, ent_tok);
             else
-                q36k::k_group_small<false><<<1, 64, 0, st>>>(ids, n_ent, Kp, nullptr, wb ? wb : L.blobs, L.stride, grp_ptr, grp_start,
+                q36k::k_group_small<false><<<1, 64, 0, st>>>(ids, n_ent, Kp, nullptr, wb ? wb : L.blobs, L.stride, nullptr, grp_ptr, grp_start,
                                                              n_groups, ent_dst, ent_tok);
             if (verify_k) group_verify(L, slot_of, T);
             return;
@@ -3253,6 +3262,22 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
         Engine::Hy& H = E.hy[li];
         H.slot_of.assign((size_t) ne, -1);
+        if (S > 0 && std::getenv("STRATA_Q36_UEA")) {
+            std::vector<unsigned long long> addresses((size_t) S);
+
+            for (int j = 0; j < S; ++j)
+                addresses[(size_t) j] =
+                    (unsigned long long)
+                    (L.blobs + (size_t) j * L.stride);
+
+            const size_t address_bytes =
+                addresses.size() * sizeof(unsigned long long);
+
+            CK(cudaMalloc(&L.slot_ptr_d, address_bytes));
+            CK(cudaMemcpy(L.slot_ptr_d, addresses.data(),
+                          address_bytes, cudaMemcpyHostToDevice));
+        }
+
         H.exp_in_slot.assign((size_t) S, 0);
         for (int s = 0; s < S; ++s) {
             H.slot_of[(size_t) s] = s;

@@ -268,7 +268,9 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
 /// expert has a VRAM slot (slot_of >= 0), the group's blob at blobs + slot * blob.
 template <bool HY>
 __global__ void k_group_small(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
-                              unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
+                              unsigned long long blob,
+                              const unsigned long long* slot_ptr,
+                              unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                               int32_t* ent_dst, int32_t* ent_tok) {
     __shared__ int sid[64];
     const int e = threadIdx.x;
@@ -292,7 +294,9 @@ __global__ void k_group_small(const int32_t* ids, int n_ent, int K_, const int32
         int g = 0;
         for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
         g += rank > 0 ? 1 : 0;
-        grp_ptr[g] = (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
+        grp_ptr[g] = (HY && slot_ptr)
+            ? slot_ptr[slot_of[id]]
+            : (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
         grp_start[g] = rank;
     }
     if (e == 0) {
@@ -309,6 +313,7 @@ template <bool HY>
 __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                                      float* __restrict__ weights, int n_tok, int ld, const int32_t* slot_of,
                                                      const uint8_t* blobs, unsigned long long blob,
+                                                     const unsigned long long* slot_ptr,
                                                      unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                                                      int32_t* ent_dst, int32_t* ent_tok) {
     constexpr int NE = 256, K = 8, V = NE / 32;
@@ -385,7 +390,9 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
         int g = 0;
         for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
         g += rank > 0 ? 1 : 0;
-        grp_ptr[g] = (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
+        grp_ptr[g] = (HY && slot_ptr)
+            ? slot_ptr[slot_of[id]]
+            : (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
         grp_start[g] = rank;
     }
     if (e == 0) {
