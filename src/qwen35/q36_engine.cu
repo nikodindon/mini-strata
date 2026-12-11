@@ -1339,6 +1339,17 @@ struct Engine {
     size_t reclaim_stage_bytes = 0;
     bool reclaim_active = false;
 
+    struct ReclaimRegion {
+        uint8_t* base;
+        size_t bytes;
+        const char* name;
+    };
+
+    std::vector<ReclaimRegion> reclaim_regions;
+
+    bool reclaim_multi =
+        std::getenv("STRATA_Q36_RECLAIM_MULTI") != nullptr;
+
     long long reclaim_transitions = 0;
 
     int stage_buffers = [] {
@@ -1549,6 +1560,29 @@ struct Engine {
             mq_gu = dalloc((size_t) ne * 2 * FF);
             mq_h = dalloc((size_t) ne * FF);
 
+            if (reclaim_multi) {
+                reclaim_regions.push_back({
+                    (uint8_t*) mq_x,
+                    MMQ::q8_bytes(ne, g.n_embd),
+                    "mq_x"
+                });
+                reclaim_regions.push_back({
+                    (uint8_t*) mq_hq,
+                    MMQ::q8_bytes(ne, g.n_ff),
+                    "mq_hq"
+                });
+                reclaim_regions.push_back({
+                    (uint8_t*) mq_gu,
+                    (size_t) ne * 2 * FF * sizeof(float),
+                    "mq_gu"
+                });
+                reclaim_regions.push_back({
+                    (uint8_t*) mq_h,
+                    (size_t) ne * FF * sizeof(float),
+                    "mq_h"
+                });
+            }
+
             if (std::getenv("STRATA_Q36_MEM_AUDIT")) {
                 const size_t bx =
                     MMQ::q8_bytes(ne, g.n_embd);
@@ -1617,6 +1651,14 @@ struct Engine {
                 std::exit(1);
             }
         }
+        if (reclaim_multi && gemm.scratch()) {
+            reclaim_regions.push_back({
+                (uint8_t*) gemm.scratch(),
+                (size_t) gemm.scratch_elems() * 2,
+                "gemm_scratch"
+            });
+        }
+
         CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
         ids = dalloc_t<int32_t>(T * Kp);
         grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
@@ -2358,6 +2400,8 @@ struct Engine {
     /// final normed hidden; `heads` rows from the end get logits (rows [T - heads, T): logits row r - (T - heads)) and
     /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
+        if (reclaim_active && T > 1)
+            restore_prefill_staging();
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && T > hybrid_t && use_pf) {
@@ -2492,12 +2536,46 @@ struct Engine {
             off += pitch * (size_t) reclaim_extra_slots;
         }
 
-        if (off > reclaim_stage_bytes) {
-            std::fprintf(stderr,
-                "UEA: reclaim capacity exceeded\n");
-            std::exit(1);
+        std::vector<ReclaimRegion> regions = {
+            {stage[0], reclaim_stage_bytes, "stage"}
+        };
+
+        if (reclaim_multi) {
+            regions.insert(regions.end(),
+                reclaim_regions.begin(),
+                reclaim_regions.end());
         }
 
+        std::vector<uint8_t*> destinations;
+        size_t ri = 0;
+        size_t roff = 0;
+
+        for (const Layer& L : m->layers) {
+            const size_t pitch =
+                (L.stride + kMmqTail + 255)
+                & ~(size_t) 255;
+
+            for (int j = 0; j < reclaim_extra_slots; ++j) {
+                while (ri < regions.size() &&
+                       pitch > regions[ri].bytes - roff) {
+                    ++ri;
+                    roff = 0;
+                }
+
+                if (ri == regions.size()) {
+                    std::fprintf(stderr,
+                        "UEA: multi-region capacity exceeded\n");
+                    std::exit(1);
+                }
+
+                destinations.push_back(
+                    regions[ri].base + roff);
+
+                roff += pitch;
+            }
+        }
+
+        size_t destination_index = 0;
         off = 0;
 
         for (size_t li = 0; li < m->layers.size(); ++li) {
@@ -2532,7 +2610,8 @@ struct Engine {
                 const int x = candidates.at((size_t) j);
                 const int slot = reclaim_base_slots + j;
 
-                uint8_t* dst = stage[0] + off;
+                uint8_t* dst =
+                    destinations.at(destination_index++);
 
                 CK(cudaMemset(dst, 0, pitch));
                 CK(cudaMemcpy(dst,
@@ -2624,6 +2703,11 @@ struct Engine {
 
         // Restore MMQ padding, including the tail.
         CK(cudaMemset(stage[0], 0, reclaim_stage_bytes));
+
+        if (reclaim_multi) {
+            for (const auto& R : reclaim_regions)
+                CK(cudaMemset(R.base, 0, R.bytes));
+        }
         CK(cudaDeviceSynchronize());
 
         reclaim_active = false;
@@ -3553,6 +3637,14 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
 
+        if (E.reclaim_multi &&
+            (E.n_sess != 1 || E.vision ||
+             E.hybrid_t > 8)) {
+            err = "UEA multi-region requires single-session "
+                  "text mode and hybrid_t <= 8";
+            return false;
+        }
+
         E.reclaim_base_slots = S;
         E.reclaim_stage_bytes = max_layer + kMmqTail;
 
@@ -3567,10 +3659,43 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 (size_t) E.reclaim_extra_slots;
         }
 
-        if (required > E.reclaim_stage_bytes) {
-            err = "UEA reclaim slots exceed staging capacity";
+        size_t max_pitch = 0;
+
+        for (Layer* L : all) {
+            const size_t pitch =
+                (L->stride + kMmqTail + 255)
+                & ~(size_t) 255;
+
+            max_pitch = std::max(max_pitch, pitch);
+        }
+
+        size_t available = E.reclaim_stage_bytes;
+        size_t capacity = available / max_pitch;
+
+        if (E.reclaim_multi) {
+            for (const auto& R : E.reclaim_regions) {
+                available += R.bytes;
+                capacity += R.bytes / max_pitch;
+
+                std::fprintf(stderr,
+                    "UEA: region %s: %.3f MiB, "
+                    "%zu conservative slots\n",
+                    R.name,
+                    (double) R.bytes / (1 << 20),
+                    R.bytes / max_pitch);
+            }
+        }
+
+        if (capacity < all.size() *
+                       (size_t) E.reclaim_extra_slots) {
+            err = "UEA reclaim slots exceed region capacity";
             return false;
         }
+
+        std::fprintf(stderr,
+            "UEA: reclaim region capacity: %zu slots, "
+            "%.3f MiB available\n",
+            capacity, (double) available / (1 << 20));
 
         std::fprintf(stderr,
             "UEA: reclaim configured: %d -> %d slots, "
