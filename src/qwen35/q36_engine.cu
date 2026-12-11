@@ -1347,6 +1347,9 @@ struct Engine {
 
     std::vector<ReclaimRegion> reclaim_regions;
 
+    bool reclaim_tails =
+        std::getenv("STRATA_Q36_RECLAIM_TAILS") != nullptr;
+
     bool reclaim_multi =
         std::getenv("STRATA_Q36_RECLAIM_MULTI") != nullptr;
 
@@ -1469,6 +1472,32 @@ struct Engine {
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         x16 = dalloc_t<__half>(T * (size_t) max_in);
+
+        if (reclaim_multi && reclaim_tails) {
+            const size_t keep_rows =
+                std::min(T, (size_t) kVerify);
+
+            const size_t total_bytes =
+                T * Kp * N * sizeof(float);
+
+            const size_t keep_bytes =
+                (keep_rows * Kp * N * sizeof(float)
+                    + 255) & ~(size_t) 255;
+
+            if (total_bytes > keep_bytes) {
+                reclaim_regions.push_back({
+                    (uint8_t*) eparts + keep_bytes,
+                    total_bytes - keep_bytes,
+                    "eparts_tail"
+                });
+            }
+
+            reclaim_regions.push_back({
+                (uint8_t*) x16,
+                T * (size_t) max_in * sizeof(__half),
+                "x16"
+            });
+        }
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, st) != CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
             std::exit(1);
@@ -2402,6 +2431,13 @@ struct Engine {
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
         if (reclaim_active && T > 1)
             restore_prefill_staging();
+
+        if (reclaim_active && reclaim_tails &&
+            (T > kVerify || T > kGemmT)) {
+            std::fprintf(stderr,
+                "UEA: unsafe activation-tail access prevented\n");
+            std::exit(1);
+        }
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && T > hybrid_t && use_pf) {
