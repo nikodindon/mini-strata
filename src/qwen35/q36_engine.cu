@@ -1547,6 +1547,39 @@ struct Engine {
             CK(cudaMalloc(&mq_hq, MMQ::q8_bytes(ne, g.n_ff)));
             mq_gu = dalloc((size_t) ne * 2 * FF);
             mq_h = dalloc((size_t) ne * FF);
+
+            if (std::getenv("STRATA_Q36_MEM_AUDIT")) {
+                const size_t bx =
+                    MMQ::q8_bytes(ne, g.n_embd);
+                const size_t bhq =
+                    MMQ::q8_bytes(ne, g.n_ff);
+                const size_t bgu =
+                    (size_t) ne * 2 * FF * sizeof(float);
+                const size_t bh =
+                    (size_t) ne * FF * sizeof(float);
+
+                std::fprintf(stderr,
+                    "MEMORY: T=%zu N=%zu FF=%zu Kp=%zu\n",
+                    T, N, FF, Kp);
+
+                std::fprintf(stderr,
+                    "MEMORY: mq_x=%.3f MiB\n",
+                    (double) bx / (1 << 20));
+                std::fprintf(stderr,
+                    "MEMORY: mq_hq=%.3f MiB\n",
+                    (double) bhq / (1 << 20));
+                std::fprintf(stderr,
+                    "MEMORY: mq_gu=%.3f MiB\n",
+                    (double) bgu / (1 << 20));
+                std::fprintf(stderr,
+                    "MEMORY: mq_h=%.3f MiB\n",
+                    (double) bh / (1 << 20));
+
+                std::fprintf(stderr,
+                    "MEMORY: MMQ total=%.3f MiB\n",
+                    (double) (bx + bhq + bgu + bh)
+                        / (1 << 20));
+            }
         }
         if (n_i8 > 0)
             std::fprintf(stderr, "strata-q36: prompt experts: %zu of %zu layers on the fused int8 kernels, %zu on our int8 kernels, %zu on MMQ (int8)\n", n_fused, n_state, n_i8,
@@ -3658,6 +3691,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
     CK(cudaMalloc(&E.ecpu, T * Kp * N * 4));
     CK(cudaMalloc(&E.d_miss, T * Kp * 4));
+
+    if (std::getenv("STRATA_Q36_MEM_AUDIT")) {
+        std::fprintf(stderr,
+            "MEMORY: ecpu=%.3f MiB, d_miss=%.3f MiB\n",
+            (double) (T * Kp * N * 4) / (1 << 20),
+            (double) (T * Kp * 4) / (1 << 20));
+
+        std::fprintf(stderr,
+            "MEMORY: hybrid_t=%d, tmax=%d\n",
+            E.hybrid_t, E.tmax);
+    }
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
     if (staging) {
