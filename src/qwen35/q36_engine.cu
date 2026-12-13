@@ -3192,8 +3192,10 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    if (kv_mode == KV_TURBO3) {
-                        if (deferred_hadamard) {
+                    
+                    auto run_attention = [&](bool defer) {
+if (kv_mode == KV_TURBO3) {
+                        if (defer) {
                             k_attn_part_turbo3<true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
@@ -3219,7 +3221,7 @@ struct Engine {
                                 n_chunk, pacc, pm, pl, rs);
                         }
                     } else if (kv_mode == KV_Q4) {
-                        if (deferred_hadamard) {
+                        if (defer) {
                             k_attn_part4<true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
@@ -3275,7 +3277,7 @@ struct Engine {
                                                                          rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, ctx,
                                                                          1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
                     }
-                    if (deferred_hadamard &&
+                    if (defer &&
                         (kv_mode == KV_Q4 ||
                          kv_mode == KV_TURBO3)) {
                         k_attn_merge<true><<<
@@ -3290,6 +3292,106 @@ struct Engine {
                                 dpos, t0, H, n_chunk,
                                 att, rs);
                     }
+                    };
+
+                    static int audit_count = 0;
+
+                    const char* audit_env =
+                        std::getenv(
+                            "STRATA_Q36_HADAMARD_AUDIT");
+
+                    const int audit_limit =
+                        audit_env ?
+                        std::atoi(audit_env) : 0;
+
+                    if (!graph_mode &&
+                        audit_count < audit_limit &&
+                        (kv_mode == KV_Q4 ||
+                         kv_mode == KV_TURBO3)) {
+
+                        const size_t count =
+                            (size_t) nt * H * HD;
+
+                        float* dst =
+                            att + (size_t) t0 * H * HD;
+
+                        std::vector<float> a(count);
+                        std::vector<float> b(count);
+
+                        run_attention(true);
+
+                        CK(cudaMemcpyAsync(
+                            b.data(), dst,
+                            count * sizeof(float),
+                            cudaMemcpyDeviceToHost, st));
+
+                        CK(cudaStreamSynchronize(st));
+
+                        run_attention(false);
+
+                        CK(cudaMemcpyAsync(
+                            a.data(), dst,
+                            count * sizeof(float),
+                            cudaMemcpyDeviceToHost, st));
+
+                        CK(cudaStreamSynchronize(st));
+
+                        double sq = 0.0;
+                        double ref_sq = 0.0;
+                        double max_abs = 0.0;
+                        double max_ref = 0.0;
+                        size_t invalid = 0;
+
+                        for (size_t i = 0;
+                             i < count; ++i) {
+
+                            if (!std::isfinite(a[i]) ||
+                                !std::isfinite(b[i])) {
+                                ++invalid;
+                                continue;
+                            }
+
+                            const double diff =
+                                (double) a[i] -
+                                (double) b[i];
+
+                            sq += diff * diff;
+
+                            ref_sq +=
+                                (double) a[i] * a[i];
+
+                            max_abs = std::max(
+                                max_abs, std::abs(diff));
+
+                            max_ref = std::max(
+                                max_ref,
+                                std::abs((double) a[i]));
+                        }
+
+                        ++audit_count;
+
+                        std::fprintf(stderr,
+                            "HADAMARD_AUDIT "
+                            "id=%d layer=%d "
+                            "t0=%d nt=%d nc=%d "
+                            "max_abs=%.9g "
+                            "max_ref=%.9g "
+                            "rmse=%.9g "
+                            "rel_l2=%.9g "
+                            "invalid=%zu\n",
+                            audit_count, (int) li,
+                            t0, nt, nc,
+                            max_abs, max_ref,
+                            std::sqrt(sq / count),
+                            std::sqrt(
+                                sq / std::max(
+                                    ref_sq, 1e-30)),
+                            invalid);
+
+                    } else {
+                        run_attention(deferred_hadamard);
+                    }
+
                 }
             }
             mm(L.wo, att, y, T);
