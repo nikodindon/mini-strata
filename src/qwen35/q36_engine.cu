@@ -1392,6 +1392,551 @@ __global__ void k_attn_part_turbo3_tiled_fast(
 }
 
 
+template<int G, typename AccT = float>
+__global__ void k_attn_part_turbo3_gqa_window(
+    const float* q,
+    const uint8_t* kc,
+    const uint8_t* vc,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx,
+    float scale, int n_chunk, int chunk0,
+    AccT* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[G][HD];
+    __shared__ float sc[G][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x + chunk0;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+    const int t = t0 + group / groups_per_token;
+    const int h0 = (group % groups_per_token) * G;
+    const int kvh = h0 / (H / HKV);
+
+    const int npos =
+        (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+
+    if (rs.kc) {
+        kc = (const uint8_t*) rs.kc[rs.slot[t]];
+        vc = (const uint8_t*) rs.vc[rs.slot[t]];
+    }
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+        qs[g][j] =
+            q[((size_t)t * H + h0 + g) * HD + j];
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[G];
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * ctx + p) * RB;
+
+        float a[G] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[G] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < G; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            scores[g] = a[g] * scale;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        const float m = block_max(scores[g], sh);
+
+        const float e =
+            p < npos ? expf(scores[g] - m) : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        if (j == 0) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    __syncthreads();
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + ((size_t)kvh * ctx + p0) * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[G] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            acc[g] += sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
+template<int G, int R, typename AccT = float>
+__global__ void k_attn_part_turbo3_tiled_window(
+    const float* q,
+    const uint8_t* kc,
+    const uint8_t* vc,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx, int nt,
+    float scale, int n_chunk, int chunk0,
+    AccT* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int N = G * R;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[N][HD];
+    __shared__ float sc[N][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x + chunk0;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+
+    const int tile = group / groups_per_token;
+    const int tr = tile * R;
+    const int t = t0 + tr;
+
+    const int h0 =
+        (group % groups_per_token) * G;
+
+    const int kvh = h0 / (H / HKV);
+
+    const int valid_r = min(R, nt - tr);
+
+    if (valid_r <= 0) return;
+
+    // Single contiguous sequence only.
+    const int first_limit = *pos0 + t + 1;
+    const int npos = first_limit + valid_r - 1;
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const bool full_tile =
+        valid_r == R &&
+        p0 + kChunkCells <= first_limit;
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+        const int r = g / G;
+        const int h = h0 + g % G;
+
+        qs[g][j] = r < valid_r
+            ? q[((size_t)(t+r)*H+h)*HD+j]
+            : 0.f;
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[N];
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * ctx + p) * RB;
+
+        float a[N] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[N] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < N; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < N; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            scores[g] =
+                g / G < valid_r &&
+                p < first_limit + g / G
+                ? a[g] * scale
+                : -INFINITY;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        const int r = g / G;
+        const int limit = first_limit + r;
+
+        const bool active =
+            r < valid_r && p0 < limit;
+
+        const float m =
+            block_max(scores[g], sh);
+
+        const float e =
+            active && p < limit
+            ? expf(scores[g] - m)
+            : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        if (j == 0 && active) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    __syncthreads();
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + ((size_t)kvh * ctx + p0) * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[N] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    if (full_tile) {
+    for (int k = 0; k < kChunkCells; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            acc[g] +=
+                sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    } else {
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g) {
+            if (g / G < valid_r &&
+                p0 + k < first_limit + g / G) {
+                acc[g] +=
+                    sc[g][k] * vs * vcode * 0.25f;
+            }
+        }
+    }
+
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        if (g / G < valid_r &&
+            p0 < first_limit + g / G) {
+            q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
+        }
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
+
+
+// One block per query/head row.
+// All persistent state remains FP32.
+
+__global__ void k_window_merge(
+    const float* pacc,
+    const float* pm,
+    const float* pl,
+    const int32_t* pos0,
+    int t0,
+    int H,
+    int chunk0,
+    int window_stride,
+    int window_count,
+    float* state_acc,
+    float* state_m,
+    float* state_l) {
+
+    constexpr int HD = 256;
+
+    const int row = blockIdx.x;
+    const int d = threadIdx.x;
+    const int t = t0 + row / H;
+
+    const int npos = *pos0 + t + 1;
+    const int nc =
+        (npos + kChunkCells - 1) / kChunkCells;
+
+    const int count =
+        min(window_count, nc - chunk0);
+
+    if (count <= 0)
+        return;
+
+    const bool first = chunk0 == 0;
+
+    const float old_m =
+        first ? -INFINITY : state_m[row];
+
+    const float old_l =
+        first ? 0.f : state_l[row];
+
+    const size_t dst = (size_t)row * HD + d;
+    const size_t base = (size_t)row * window_stride;
+
+    float M = old_m;
+
+    for (int c = 0; c < count; ++c)
+        M = fmaxf(M, pm[base + c]);
+
+    const float old_w =
+        first ? 0.f : expf(old_m - M);
+
+    float num =
+        first ? 0.f : state_acc[dst] * old_w;
+
+    float den = old_l * old_w;
+
+    for (int c = 0; c < count; ++c) {
+        const size_t o = base + c;
+        const float w = expf(pm[o] - M);
+
+        num += w * pacc[o * HD + d];
+        den += w * pl[o];
+    }
+
+    // Every thread must finish reading old state
+    // before thread zero overwrites its metadata.
+    __syncthreads();
+
+    state_acc[dst] = num;
+
+    if (d == 0) {
+        state_m[row] = M;
+        state_l[row] = den;
+    }
+}
+
+__global__ void k_window_finish(
+    const float* state_acc,
+    const float* state_l,
+    const float* gate,
+    int t0,
+    int H,
+    float* out) {
+
+    constexpr int HD = 256;
+
+    const int row = blockIdx.x;
+    const int d = threadIdx.x;
+    const int t = t0 + row / H;
+    const int h = row % H;
+
+    const size_t src = (size_t)row * HD + d;
+
+    const size_t dst =
+        ((size_t)t * H + h) * HD + d;
+
+    out[dst] =
+        (state_acc[src] / state_l[row]) *
+        sigm(gate[dst]);
+}
+
+
 template<typename AccT = float>
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, AccT* pacc, float* pm, float* pl, RowSel rs) {
@@ -2310,6 +2855,33 @@ struct Engine {
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
 
+
+    const int window_budget = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_WINDOW_BUDGET");
+
+        return v
+            ? std::max(0, std::min(8192, std::atoi(v)))
+            : 0;
+    }();
+
+
+    const int window_audit_limit = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_WINDOW_AUDIT");
+        return v ? std::max(0, std::atoi(v)) : 0;
+    }();
+
+    float* window_ref_acc = nullptr;
+    float* window_ref_m = nullptr;
+    float* window_ref_l = nullptr;
+
+    size_t scratch_cells = 0;
+
+    float* window_acc = nullptr;
+    float* window_m = nullptr;
+    float* window_l = nullptr;
+
     const bool scratch_fp16 = [] {
         const char* v =
             std::getenv("STRATA_Q36_SCRATCH_FP16");
@@ -3019,8 +3591,39 @@ struct Engine {
             g.n_head *
             std::min<int64_t>((int64_t) T, split_rows));   // 64 query tokens per attention batch
 
+
+        if (window_budget > 0 &&
+            (scratch_fp16 || scratch_audit_limit > 0 ||
+             kv_mode != KV_TURBO3 ||
+             !split_prefill_att ||
+             m->has_mtp || n_sess != 1 ||
+             !precompute_q || deferred_hadamard)) {
+
+            std::fprintf(stderr,
+                "WINDOW: unsupported configuration\n");
+            std::exit(2);
+        }
+
+        const size_t full_cells =
+            (size_t) att_rows * n_chunk;
+
+        scratch_cells = full_cells;
+
+        if (window_budget > 0) {
+
+            const size_t budget_cells =
+                (size_t) std::max(
+                    window_budget,
+                    att_rows / (int) g.n_head)
+                * g.n_head;
+
+            scratch_cells =
+                std::min(full_cells, budget_cells);
+        }
+
         const size_t partial_elems =
-            (size_t) att_rows * n_chunk * g.head_dim;
+            scratch_cells * g.head_dim;
+
 
 
         if (scratch_fp16 || scratch_audit_limit > 0)
@@ -3040,8 +3643,43 @@ struct Engine {
             (double) partial_elems *
                 (scratch_fp16 ? 2 : 4) / (1 << 20));
 
-        pm = dalloc((size_t) att_rows * n_chunk);
-        pl = dalloc((size_t) att_rows * n_chunk);
+
+        pm = dalloc(scratch_cells);
+        pl = dalloc(scratch_cells);
+
+        if (window_budget > 0) {
+
+            window_acc = dalloc(
+                (size_t) att_rows * g.head_dim);
+
+            window_m = dalloc(att_rows);
+            window_l = dalloc(att_rows);
+
+            if (window_audit_limit > 0) {
+
+                window_ref_acc = dalloc(
+                    full_cells * g.head_dim);
+
+                window_ref_m = dalloc(full_cells);
+                window_ref_l = dalloc(full_cells);
+
+                std::fprintf(stderr,
+                    "WINDOW_AUDIT: full reference "
+                    "scratch allocated\n");
+            }
+
+
+            const double mib =
+                (double)(scratch_cells + att_rows) *
+                (g.head_dim + 2) * sizeof(float)
+                / (1 << 20);
+
+            std::fprintf(stderr,
+                "WINDOW: budget=%d scratch=%.6f MiB "
+                "cells=%zu\n",
+                window_budget, mib, scratch_cells);
+        }
+
 
         std::fprintf(stderr,
             "KV: Split-K query_tokens=%d, "
@@ -3049,7 +3687,7 @@ struct Engine {
             (int) (att_rows / g.n_head),
             (int) g.n_head,
             n_chunk,
-            (double) ((size_t) att_rows * n_chunk *
+            (double) (scratch_cells *
                 (g.head_dim * (scratch_fp16 ? 2 : 4) + 2 * sizeof(float)))
                 / (1 << 20));
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
@@ -3775,6 +4413,303 @@ struct Engine {
                             active_gqa = 8;
                         else
                             active_gqa = 4;
+                    }
+
+
+                    if (window_budget > 0) {
+
+                        if (graph_mode || rows_mode ||
+                            rs.cell || rs.kc ||
+                            !q_rotated ||
+                            kv_mode != KV_TURBO3 ||
+                            H != 16 || HKV != 2 ||
+                            HD != 256) {
+
+                            std::fprintf(stderr,
+                                "WINDOW: unsupported "
+                                "attention dispatch\n");
+
+                            std::exit(2);
+                        }
+
+                        const size_t query_rows =
+                            (size_t) nt * H;
+
+                        const int win = (int) std::min(
+                            (size_t) nc,
+                            scratch_cells / query_rows);
+
+                        if (win < 1 || nc < 1) {
+                            std::fprintf(stderr,
+                                "WINDOW: invalid capacity\n");
+                            std::exit(2);
+                        }
+
+                        const bool tiled =
+                            tiled_prefill &&
+                            nt == 8 &&
+                            nc >= tiled_min_chunks;
+
+                        static bool direct_logged = false;
+                        static bool window_logged = false;
+
+                        if (nc <= win) {
+
+                            if (!direct_logged) {
+                                std::fprintf(stderr,
+                                    "WINDOW_DIRECT: "
+                                    "nt=%d nc=%d\n",
+                                    nt, nc);
+
+                                direct_logged = true;
+                            }
+
+                            if (tiled) {
+                                k_attn_part_turbo3_tiled_fast<4,2>
+                                    <<<dim3(nc,nt*H/8),
+                                       256,0,st>>>(
+                                        q,
+                                        (const uint8_t*) kc[li],
+                                        (const uint8_t*) vc[li],
+                                        dpos,t0,H,HKV,ctx,nt,
+                                        1.f/sqrtf((float)HD),
+                                        nc,pacc,pm,pl,rs);
+
+                            } else {
+
+                                // Keep adaptive GQA selection.
+
+                                if (active_gqa == 2) {
+                                    k_attn_part_turbo3_gqa<2>
+                                        <<<dim3(nc,nt*H/2),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+
+                                } else if (active_gqa == 4) {
+                                    k_attn_part_turbo3_gqa<4>
+                                        <<<dim3(nc,nt*H/4),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+
+                                } else if (active_gqa == 8) {
+                                    k_attn_part_turbo3_gqa<8>
+                                        <<<dim3(nc,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+
+                                } else {
+                                    k_attn_part_turbo3<false,true>
+                                        <<<dim3(nc,nt*H),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+                                }
+                            }
+
+                            k_attn_merge<false>
+                                <<<nt*H,HD,0,st>>>(
+                                    pacc,pm,pl,gate,
+                                    dpos,t0,H,nc,att,rs);
+
+                        } else {
+
+                            if (!window_logged) {
+                                std::fprintf(stderr,
+                                    "WINDOW_ACTIVE: nt=%d "
+                                    "nc=%d win=%d tiled=%d\n",
+                                    nt,nc,win,(int)tiled);
+
+                                window_logged = true;
+                            }
+
+                            for (int c0=0;c0<nc;c0+=win) {
+
+                                const int count =
+                                    std::min(win,nc-c0);
+
+                                if (tiled) {
+                                    k_attn_part_turbo3_tiled_window<4,2>
+                                        <<<dim3(count,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,nt,
+                                            1.f/sqrtf((float)HD),
+                                            win,c0,pacc,pm,pl,rs);
+                                } else {
+                                    k_attn_part_turbo3_gqa_window<8>
+                                        <<<dim3(count,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            win,c0,pacc,pm,pl,rs);
+                                }
+
+                                k_window_merge
+                                    <<<nt*H,HD,0,st>>>(
+                                        pacc,pm,pl,dpos,t0,H,
+                                        c0,win,count,
+                                        window_acc,
+                                        window_m,window_l);
+                            }
+
+                            k_window_finish
+                                <<<nt*H,HD,0,st>>>(
+                                    window_acc,window_l,
+                                    gate,t0,H,att);
+
+                            if (window_audit_limit > 0) {
+
+                                static int audit_count = 0;
+
+                                const bool capture =
+                                    audit_count <
+                                    window_audit_limit;
+
+                                const size_t count =
+                                    (size_t) nt * H * HD;
+
+                                float* dst =
+                                    att + (size_t)t0 * H * HD;
+
+                                std::vector<float> test;
+                                std::vector<float> ref;
+
+                                if (capture) {
+                                    test.resize(count);
+                                    ref.resize(count);
+
+                                    CK(cudaMemcpyAsync(
+                                        test.data(), dst,
+                                        count*sizeof(float),
+                                        cudaMemcpyDeviceToHost,
+                                        st));
+
+                                    CK(cudaStreamSynchronize(st));
+                                }
+
+                                // Same Q, KV and local
+                                // partial computation.
+
+                                if (tiled) {
+                                    k_attn_part_turbo3_tiled_fast<4,2>
+                                        <<<dim3(nc,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,nt,
+                                            1.f/sqrtf((float)HD),
+                                            nc,window_ref_acc,
+                                            window_ref_m,
+                                            window_ref_l,rs);
+                                } else {
+                                    k_attn_part_turbo3_gqa<8>
+                                        <<<dim3(nc,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            (const uint8_t*) kc[li],
+                                            (const uint8_t*) vc[li],
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,window_ref_acc,
+                                            window_ref_m,
+                                            window_ref_l,rs);
+                                }
+
+                                k_attn_merge<false>
+                                    <<<nt*H,HD,0,st>>>(
+                                        window_ref_acc,
+                                        window_ref_m,
+                                        window_ref_l,
+                                        gate,dpos,t0,H,nc,
+                                        att,rs);
+
+                                // The historical result
+                                // remains the engine output.
+
+                                if (capture) {
+
+                                    CK(cudaMemcpyAsync(
+                                        ref.data(), dst,
+                                        count*sizeof(float),
+                                        cudaMemcpyDeviceToHost,
+                                        st));
+
+                                    CK(cudaStreamSynchronize(st));
+
+                                    double sq = 0.0;
+                                    double norm = 0.0;
+                                    double max_abs = 0.0;
+
+                                    size_t invalid = 0;
+                                    size_t diff = 0;
+
+                                    for (size_t i=0;i<count;++i) {
+
+                                        if (!std::isfinite(ref[i]) ||
+                                            !std::isfinite(test[i])) {
+                                            ++invalid;
+                                            continue;
+                                        }
+
+                                        const double d =
+                                            (double)test[i]-ref[i];
+
+                                        sq += d*d;
+                                        norm += (double)ref[i]*ref[i];
+
+                                        max_abs = std::max(
+                                            max_abs,std::abs(d));
+
+                                        diff += test[i] != ref[i];
+                                    }
+
+                                    ++audit_count;
+
+                                    std::fprintf(stderr,
+                                        "WINDOW_AUDIT "
+                                        "id=%d layer=%d "
+                                        "nt=%d nc=%d win=%d "
+                                        "tiled=%d diff=%zu "
+                                        "max_abs=%.9g "
+                                        "rel_l2=%.9g "
+                                        "invalid=%zu\n",
+                                        audit_count,(int)li,
+                                        nt,nc,win,(int)tiled,
+                                        diff,max_abs,
+                                        std::sqrt(sq/std::max(
+                                            norm,1e-30)),
+                                        invalid);
+                                }
+                            }
+
+                        }
+
+                        continue;
                     }
 
                     auto run_attention_typed = [&](bool defer, auto* partial) {
