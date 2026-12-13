@@ -586,6 +586,7 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
     }
 }
 
+template<bool Deferred>
 __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
                              float* pacc, float* pm, float* pl, RowSel rs) {
@@ -640,10 +641,16 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
         if (nib > 7) nib -= 16;
         acc += sc[k] * __half2float(vs[(size_t) k * (HD / 32) + (j >> 5)]) * (float) nib;
     }
-    ob[j] = acc;
-    fwht256_row(ob);   // back out of the Hadamard basis: the output is a mix of rotated V and H is its own inverse
-    const size_t o = (size_t) row * n_chunk + c;
-    pacc[o * HD + j] = ob[j];
+    const size_t o =
+        (size_t) row * n_chunk + c;
+
+    if constexpr (Deferred) {
+        pacc[o * HD + j] = acc;
+    } else {
+        ob[j] = acc;
+        fwht256_row(ob);
+        pacc[o * HD + j] = ob[j];
+    }
     if (j == 0) {
         pm[o] = m;
         pl[o] = l;
@@ -824,6 +831,7 @@ __global__ void k_kv_turbo3_f16(const uint8_t* kc, const uint8_t* vc, __half* k1
     v16[o] = __float2half(vb[d]);
 }
 
+template<bool Deferred>
 __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint8_t* vc,
                                    const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
                                    float* pacc, float* pm, float* pl, RowSel rs) {
@@ -878,10 +886,16 @@ __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint
         const float vs = __half2float(*(const __half*) (blk + vb * 14));
         acc += sc[k] * vs * ((float) code - 3.5f) * 0.25f;
     }
-    ob[j] = acc;
-    fwht256_row(ob);   // back out of the Hadamard basis: the output is a mix of rotated V and H is its own inverse
-    const size_t o = (size_t) row * n_chunk + c;
-    pacc[o * HD + j] = ob[j];
+    const size_t o =
+        (size_t) row * n_chunk + c;
+
+    if constexpr (Deferred) {
+        pacc[o * HD + j] = acc;
+    } else {
+        ob[j] = acc;
+        fwht256_row(ob);
+        pacc[o * HD + j] = ob[j];
+    }
     if (j == 0) {
         pm[o] = m;
         pl[o] = l;
@@ -928,6 +942,7 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     }
 }
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
+template<bool Deferred>
 __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
     constexpr int HD = 256;
@@ -944,6 +959,13 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
         den += w * pl[o];
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
+    if constexpr (Deferred) {
+        __shared__ float merged[HD];
+        merged[d] = num;
+        fwht256_row(merged);
+        num = merged[d];
+    }
+
     out[gi] = num / den * sigm(gate[gi]);
 }
 
@@ -1876,6 +1898,12 @@ struct Engine {
     bool split_prefill_att = [] {
         const char* v =
             std::getenv("STRATA_Q36_SPLIT_PREFILL_ATT");
+        return v && std::atoi(v) == 1;
+    }();
+
+    bool deferred_hadamard = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_DEFER_HADAMARD");
         return v && std::atoi(v) == 1;
     }();
 
@@ -3165,7 +3193,8 @@ struct Engine {
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     if (kv_mode == KV_TURBO3) {
-                        k_attn_part_turbo3<<<
+                        if (deferred_hadamard) {
+                            k_attn_part_turbo3<true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3176,8 +3205,22 @@ struct Engine {
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                        } else {
+                            k_attn_part_turbo3<false><<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                        }
                     } else if (kv_mode == KV_Q4) {
-                        k_attn_part4<<<
+                        if (deferred_hadamard) {
+                            k_attn_part4<true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3192,6 +3235,23 @@ struct Engine {
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                        } else {
+                            k_attn_part4<false><<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const int8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const int8_t*) vc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) ksc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) vsc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                        }
                     } else if (kv_mode == KV_INT8) {
                         k_attn_part8<<<
                             dim3(nc, nt * H),
@@ -3215,7 +3275,21 @@ struct Engine {
                                                                          rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, ctx,
                                                                          1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
                     }
-                    k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
+                    if (deferred_hadamard &&
+                        (kv_mode == KV_Q4 ||
+                         kv_mode == KV_TURBO3)) {
+                        k_attn_merge<true><<<
+                            nt * H, HD, 0, st>>>(
+                                pacc, pm, pl, gate,
+                                dpos, t0, H, n_chunk,
+                                att, rs);
+                    } else {
+                        k_attn_merge<false><<<
+                            nt * H, HD, 0, st>>>(
+                                pacc, pm, pl, gate,
+                                dpos, t0, H, n_chunk,
+                                att, rs);
+                    }
                 }
             }
             mm(L.wo, att, y, T);
