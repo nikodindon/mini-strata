@@ -586,7 +586,21 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
     }
 }
 
-template<bool Deferred>
+
+// Rotate each Q row once before Split-K attention.
+__global__ void k_attn_rotate_q(float* q) {
+    constexpr int HD = 256;
+    __shared__ float buf[HD];
+
+    const int d = threadIdx.x;
+    const size_t off = (size_t) blockIdx.x * HD;
+
+    buf[d] = q[off + d];
+    fwht256_row(buf);
+    q[off + d] = buf[d];
+}
+
+template<bool Deferred, bool QRotated = false>
 __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
                              float* pacc, float* pm, float* pl, RowSel rs) {
@@ -606,7 +620,9 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
-    fwht256_row(qs);   // the query into the Hadamard basis too: <Hq, Hk> = <q, k>, so the scores are unchanged
+    if constexpr (!QRotated) {
+        fwht256_row(qs);
+    }
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
@@ -831,7 +847,7 @@ __global__ void k_kv_turbo3_f16(const uint8_t* kc, const uint8_t* vc, __half* k1
     v16[o] = __float2half(vb[d]);
 }
 
-template<bool Deferred>
+template<bool Deferred, bool QRotated = false>
 __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint8_t* vc,
                                    const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
                                    float* pacc, float* pm, float* pl, RowSel rs) {
@@ -849,7 +865,9 @@ __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
-    fwht256_row(qs);   // the query into the Hadamard basis too: <Hq, Hk> = <q, k>, so the scores are unchanged
+    if constexpr (!QRotated) {
+        fwht256_row(qs);
+    }
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
@@ -1904,6 +1922,12 @@ struct Engine {
     bool deferred_hadamard = [] {
         const char* v = std::getenv(
             "STRATA_Q36_DEFER_HADAMARD");
+        return v && std::atoi(v) == 1;
+    }();
+
+    bool precompute_q = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_PRECOMPUTE_Q");
         return v && std::atoi(v) == 1;
     }();
 
@@ -3187,6 +3211,16 @@ struct Engine {
             } else {
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
                 // context, past-the-end chunks return at once)
+                const bool q_rotated =
+                    precompute_q &&
+                    (kv_mode == KV_Q4 ||
+                     kv_mode == KV_TURBO3);
+
+                if (q_rotated) {
+                    k_attn_rotate_q<<<
+                        T * H, HD, 0, st>>>(q);
+                }
+
                 const int rows_per = att_rows / H;
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
@@ -3196,7 +3230,8 @@ struct Engine {
                     auto run_attention = [&](bool defer) {
 if (kv_mode == KV_TURBO3) {
                         if (defer) {
-                            k_attn_part_turbo3<true><<<
+                            if (q_rotated) {
+                                k_attn_part_turbo3<true, true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3207,8 +3242,22 @@ if (kv_mode == KV_TURBO3) {
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                            } else {
+                                k_attn_part_turbo3<true, false><<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                            }
                         } else {
-                            k_attn_part_turbo3<false><<<
+                            if (q_rotated) {
+                                k_attn_part_turbo3<false, true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3219,10 +3268,24 @@ if (kv_mode == KV_TURBO3) {
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                            } else {
+                                k_attn_part_turbo3<false, false><<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                            }
                         }
                     } else if (kv_mode == KV_Q4) {
                         if (defer) {
-                            k_attn_part4<true><<<
+                            if (q_rotated) {
+                                k_attn_part4<true, true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3237,8 +3300,26 @@ if (kv_mode == KV_TURBO3) {
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                            } else {
+                                k_attn_part4<true, false><<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const int8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const int8_t*) vc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) ksc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) vsc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                            }
                         } else {
-                            k_attn_part4<false><<<
+                            if (q_rotated) {
+                                k_attn_part4<false, true><<<
                             dim3(nc, nt * H),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3253,6 +3334,23 @@ if (kv_mode == KV_TURBO3) {
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                            } else {
+                                k_attn_part4<false, false><<<
+                            dim3(nc, nt * H),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const int8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const int8_t*) vc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) ksc[li],
+                                rows_mode ? nullptr :
+                                    (const __half*) vsc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                            }
                         }
                     } else if (kv_mode == KV_INT8) {
                         k_attn_part8<<<
