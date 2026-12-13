@@ -1109,6 +1109,260 @@ __global__ void k_attn_part_turbo3_gqa(
     }
 }
 
+// Experimental single-sequence tiled attention
+template<int G, int R>
+__global__ void k_attn_part_turbo3_tiled_fast(
+    const float* q,
+    const uint8_t* kc,
+    const uint8_t* vc,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx, int nt,
+    float scale, int n_chunk,
+    float* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int N = G * R;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[N][HD];
+    __shared__ float sc[N][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+
+    const int tile = group / groups_per_token;
+    const int tr = tile * R;
+    const int t = t0 + tr;
+
+    const int h0 =
+        (group % groups_per_token) * G;
+
+    const int kvh = h0 / (H / HKV);
+
+    const int valid_r = min(R, nt - tr);
+
+    if (valid_r <= 0) return;
+
+    // Single contiguous sequence only.
+    const int first_limit = *pos0 + t + 1;
+    const int npos = first_limit + valid_r - 1;
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const bool full_tile =
+        valid_r == R &&
+        p0 + kChunkCells <= first_limit;
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+        const int r = g / G;
+        const int h = h0 + g % G;
+
+        qs[g][j] = r < valid_r
+            ? q[((size_t)(t+r)*H+h)*HD+j]
+            : 0.f;
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[N];
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * ctx + p) * RB;
+
+        float a[N] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[N] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < N; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < N; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            scores[g] =
+                g / G < valid_r &&
+                p < first_limit + g / G
+                ? a[g] * scale
+                : -INFINITY;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        const int r = g / G;
+        const int limit = first_limit + r;
+
+        const bool active =
+            r < valid_r && p0 < limit;
+
+        const float m =
+            block_max(scores[g], sh);
+
+        const float e =
+            active && p < limit
+            ? expf(scores[g] - m)
+            : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + c;
+
+        if (j == 0 && active) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + ((size_t)kvh * ctx + p0) * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[N] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    if (full_tile) {
+    for (int k = 0; k < kChunkCells; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            acc[g] +=
+                sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    } else {
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g) {
+            if (g / G < valid_r &&
+                p0 + k < first_limit + g / G) {
+                acc[g] +=
+                    sc[g][k] * vs * vcode * 0.25f;
+            }
+        }
+    }
+
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + c;
+
+        if (g / G < valid_r &&
+            p0 < first_limit + g / G) {
+            pacc[o * HD + j] = ob[j];
+        }
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
+
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
@@ -2132,6 +2386,18 @@ struct Engine {
 
         return (g == 2 || g == 4 || g == 8)
             ? g : 1;
+    }();
+
+    bool tiled_prefill = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_TILED_PREFILL");
+        return v && std::atoi(v) == 1;
+    }();
+
+    int tiled_min_chunks = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_TILED_MIN_CHUNKS");
+        return v ? std::max(1, std::atoi(v)) : 64;
     }();
 
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
@@ -3444,7 +3710,36 @@ struct Engine {
                     }
 
                     auto run_attention = [&](bool defer) {
-if (kv_mode == KV_TURBO3 &&
+if (tiled_prefill &&
+                        kv_mode == KV_TURBO3 &&
+                        q_rotated && !defer &&
+                        !rows_mode && !graph_mode &&
+                        !rs.cell && !rs.kc &&
+                        H == 16 && HKV == 2 &&
+                        HD == 256 &&
+                        nt == 8 &&
+                        nc >= tiled_min_chunks) {
+
+                        static bool tiled_logged = false;
+
+                        if (!tiled_logged) {
+                            fprintf(stderr,
+                                "TILE42: active, nt=%d, nc=%d, t0=%d\n",
+                                nt, nc, t0);
+                            tiled_logged = true;
+                        }
+
+                        k_attn_part_turbo3_tiled_fast<4,2>
+                            <<<dim3(nc, (nt / 2) * (H / 4)),
+                               kChunkCells, 0, st>>>(
+                                q,
+                                (const uint8_t*) kc[li],
+                                (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx, nt,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+
+                    } else if (kv_mode == KV_TURBO3 &&
                         q_rotated && !defer &&
                         active_gqa > 1 &&
                         HKV > 0 &&
