@@ -355,8 +355,34 @@ __global__ void k_attn_prep_h(const float* qg, const float* kx, const float* vx,
     }
 }
 
+
+// The compact representation stores a locally
+// normalized attention vector in FP16.
+template<typename AccT>
+__device__ __forceinline__ void q36_store_partial(
+    AccT* dst, float value, float sum) {
+
+    if constexpr (std::is_same_v<AccT, __half>) {
+        *dst = __float2half_rn(value / sum);
+    } else {
+        *dst = value;
+    }
+}
+
+template<typename AccT>
+__device__ __forceinline__ float q36_load_partial(
+    const AccT* src, float sum) {
+
+    if constexpr (std::is_same_v<AccT, __half>) {
+        return __half2float(*src) * sum;
+    } else {
+        return *src;
+    }
+}
+
+template<typename AccT = float>
 __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc, const int32_t* pos0, int t0, int H,
-                              int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+                              int HKV, int ctx, float scale, int n_chunk, AccT* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
@@ -388,7 +414,7 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
     const __half* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
     for (int k = 0; k < n; ++k) acc += sc[k] * __half2float(vp[(size_t) k * HD]);
     const size_t o = (size_t) row * n_chunk + c;
-    pacc[o * HD + j] = acc;
+    q36_store_partial(pacc + o * HD + j, acc, l);
     if (j == 0) {
         pm[o] = m;
         pl[o] = l;
@@ -449,9 +475,10 @@ __global__ void k_attn_prep_q8(const float* qg, const float* kx, const float* vx
     }
 }
 
+template<typename AccT = float>
 __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc, const float* ksc, const float* vsc,
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
-                             float* pacc, float* pm, float* pl, RowSel rs) {
+                             AccT* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
@@ -486,7 +513,7 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
     const float* vs = vsc + (size_t) kvh * ctx + p0;
     for (int k = 0; k < n; ++k) acc += sc[k] * vs[k] * (float) vp[(size_t) k * HD];
     const size_t o = (size_t) row * n_chunk + c;
-    pacc[o * HD + j] = acc;
+    q36_store_partial(pacc + o * HD + j, acc, l);
     if (j == 0) {
         pm[o] = m;
         pl[o] = l;
@@ -600,10 +627,10 @@ __global__ void k_attn_rotate_q(float* q) {
     q[off + d] = buf[d];
 }
 
-template<bool Deferred, bool QRotated = false>
+template<bool Deferred, bool QRotated = false, typename AccT = float>
 __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
-                             float* pacc, float* pm, float* pl, RowSel rs) {
+                             AccT* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
     const int c = blockIdx.x, row = blockIdx.y;
@@ -661,11 +688,11 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
         (size_t) row * n_chunk + c;
 
     if constexpr (Deferred) {
-        pacc[o * HD + j] = acc;
+        q36_store_partial(pacc + o * HD + j, acc, l);
     } else {
         ob[j] = acc;
         fwht256_row(ob);
-        pacc[o * HD + j] = ob[j];
+        q36_store_partial(pacc + o * HD + j, ob[j], l);
     }
     if (j == 0) {
         pm[o] = m;
@@ -847,10 +874,10 @@ __global__ void k_kv_turbo3_f16(const uint8_t* kc, const uint8_t* vc, __half* k1
     v16[o] = __float2half(vb[d]);
 }
 
-template<bool Deferred, bool QRotated = false>
+template<bool Deferred, bool QRotated = false, typename AccT = float>
 __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint8_t* vc,
                                    const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
-                                   float* pacc, float* pm, float* pl, RowSel rs) {
+                                   AccT* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
     const int c = blockIdx.x, row = blockIdx.y;
@@ -908,11 +935,11 @@ __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint
         (size_t) row * n_chunk + c;
 
     if constexpr (Deferred) {
-        pacc[o * HD + j] = acc;
+        q36_store_partial(pacc + o * HD + j, acc, l);
     } else {
         ob[j] = acc;
         fwht256_row(ob);
-        pacc[o * HD + j] = ob[j];
+        q36_store_partial(pacc + o * HD + j, ob[j], l);
     }
     if (j == 0) {
         pm[o] = m;
@@ -923,7 +950,7 @@ __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint
 
 // GQA: share packed K/V decoding across G query heads.
 // Q is already rotated. Output remains in the original basis.
-template<int G>
+template<int G, typename AccT = float>
 __global__ void k_attn_part_turbo3_gqa(
     const float* q,
     const uint8_t* kc,
@@ -931,7 +958,7 @@ __global__ void k_attn_part_turbo3_gqa(
     const int32_t* pos0,
     int t0, int H, int HKV, int ctx,
     float scale, int n_chunk,
-    float* pacc, float* pm, float* pl,
+    AccT* pacc, float* pm, float* pl,
     RowSel rs) {
 
     constexpr int HD = 256;
@@ -1048,6 +1075,7 @@ __global__ void k_attn_part_turbo3_gqa(
         }
     }
 
+    __syncthreads();
     const int n = min(kChunkCells, npos - p0);
 
     const uint8_t* vp =
@@ -1101,7 +1129,7 @@ __global__ void k_attn_part_turbo3_gqa(
 
         const size_t o = row * n_chunk + c;
 
-        pacc[o * HD + j] = ob[j];
+        q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
 
         // All threads must finish reading ob
         // before another head overwrites it.
@@ -1110,7 +1138,7 @@ __global__ void k_attn_part_turbo3_gqa(
 }
 
 // Experimental single-sequence tiled attention
-template<int G, int R>
+template<int G, int R, typename AccT = float>
 __global__ void k_attn_part_turbo3_tiled_fast(
     const float* q,
     const uint8_t* kc,
@@ -1118,7 +1146,7 @@ __global__ void k_attn_part_turbo3_tiled_fast(
     const int32_t* pos0,
     int t0, int H, int HKV, int ctx, int nt,
     float scale, int n_chunk,
-    float* pacc, float* pm, float* pl,
+    AccT* pacc, float* pm, float* pl,
     RowSel rs) {
 
     constexpr int HD = 256;
@@ -1264,6 +1292,7 @@ __global__ void k_attn_part_turbo3_tiled_fast(
         }
     }
 
+    __syncthreads();
     const int n = min(kChunkCells, npos - p0);
 
     const uint8_t* vp =
@@ -1353,7 +1382,7 @@ __global__ void k_attn_part_turbo3_tiled_fast(
 
         if (g / G < valid_r &&
             p0 < first_limit + g / G) {
-            pacc[o * HD + j] = ob[j];
+            q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
         }
 
         // All threads must finish reading ob
@@ -1363,8 +1392,9 @@ __global__ void k_attn_part_turbo3_tiled_fast(
 }
 
 
+template<typename AccT = float>
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
-                            int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+                            int HKV, int ctx, float scale, int n_chunk, AccT* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
@@ -1396,15 +1426,15 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
     for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
     const size_t o = (size_t) row * n_chunk + c;
-    pacc[o * HD + j] = acc;
+    q36_store_partial(pacc + o * HD + j, acc, l);
     if (j == 0) {
         pm[o] = m;
         pl[o] = l;
     }
 }
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
-template<bool Deferred>
-__global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
+template<bool Deferred, typename AccT = float>
+__global__ void k_attn_merge(const AccT* pacc, const float* pm, const float* pl, const float* gate,
                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
     constexpr int HD = 256;
     const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
@@ -1416,7 +1446,7 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
     for (int c = 0; c < nc; ++c) {
         const size_t o = (size_t) row * n_chunk + c;
         const float w = expf(pm[o] - M);
-        num += w * pacc[o * HD + d];
+        num += w * q36_load_partial(pacc + o * HD + d, pl[o]);
         den += w * pl[o];
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
@@ -2268,7 +2298,24 @@ struct Engine {
     int32_t *ids, *grp_start, *n_groups, *ent_dst, *ent_tok, *tok, *pos0, *pick;
     int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position, [2..9] picks, [10] max rows, [16..] tokens
     unsigned long long* grp_ptr;
-    float *pacc, *pm, *pl, *amv;
+
+    float* pacc = nullptr;
+    __half* pacc_half = nullptr;
+    float *pm, *pl, *amv;
+
+
+    const int scratch_audit_limit = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_SCRATCH_AUDIT");
+        return v ? std::max(0, std::atoi(v)) : 0;
+    }();
+
+    const bool scratch_fp16 = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_SCRATCH_FP16");
+        return v && std::atoi(v) == 1;
+    }();
+
     int32_t* ami;
     enum KvMode {
         KV_FP32,
@@ -2971,7 +3018,28 @@ struct Engine {
         att_rows = (int) (
             g.n_head *
             std::min<int64_t>((int64_t) T, split_rows));   // 64 query tokens per attention batch
-        pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
+
+        const size_t partial_elems =
+            (size_t) att_rows * n_chunk * g.head_dim;
+
+
+        if (scratch_fp16 || scratch_audit_limit > 0)
+            pacc_half = dalloc_t<__half>(partial_elems);
+
+        if (!scratch_fp16 || scratch_audit_limit > 0)
+            pacc = dalloc(partial_elems);
+
+        if (scratch_audit_limit > 0)
+            std::fprintf(stderr,
+                "SCRATCH_AUDIT: both formats allocated\n");
+
+
+        std::fprintf(stderr,
+            "SCRATCH: %s, accumulator=%.3f MiB\n",
+            scratch_fp16 ? "fp16-normalized" : "fp32",
+            (double) partial_elems *
+                (scratch_fp16 ? 2 : 4) / (1 << 20));
+
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
 
@@ -2982,7 +3050,7 @@ struct Engine {
             (int) g.n_head,
             n_chunk,
             (double) ((size_t) att_rows * n_chunk *
-                (g.head_dim + 2) * sizeof(float))
+                (g.head_dim * (scratch_fp16 ? 2 : 4) + 2 * sizeof(float)))
                 / (1 << 20));
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
@@ -3695,7 +3763,7 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    
+
                     int active_gqa = gqa_group;
 
                     if (active_gqa == 0) {
@@ -3709,7 +3777,7 @@ struct Engine {
                             active_gqa = 4;
                     }
 
-                    auto run_attention = [&](bool defer) {
+                    auto run_attention_typed = [&](bool defer, auto* partial) {
 if (tiled_prefill &&
                         kv_mode == KV_TURBO3 &&
                         q_rotated && !defer &&
@@ -3737,7 +3805,7 @@ if (tiled_prefill &&
                                 (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx, nt,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
 
                     } else if (kv_mode == KV_TURBO3 &&
                         q_rotated && !defer &&
@@ -3758,7 +3826,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                         } else if (active_gqa == 4) {
                             k_attn_part_turbo3_gqa<4><<<
                             dim3(nc, nt * (H / 4)),
@@ -3770,7 +3838,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                         } else {
                             k_attn_part_turbo3_gqa<2><<<
                             dim3(nc, nt * (H / 2)),
@@ -3782,7 +3850,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                         }
 
                     } else if (kv_mode == KV_TURBO3) {
@@ -3798,7 +3866,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             } else {
                                 k_attn_part_turbo3<true, false><<<
                             dim3(nc, nt * H),
@@ -3810,7 +3878,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             }
                         } else {
                             if (q_rotated) {
@@ -3824,7 +3892,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             } else {
                                 k_attn_part_turbo3<false, false><<<
                             dim3(nc, nt * H),
@@ -3836,7 +3904,7 @@ if (tiled_prefill &&
                                     (const uint8_t*) vc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             }
                         }
                     } else if (kv_mode == KV_Q4) {
@@ -3856,7 +3924,7 @@ if (tiled_prefill &&
                                     (const __half*) vsc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             } else {
                                 k_attn_part4<true, false><<<
                             dim3(nc, nt * H),
@@ -3872,7 +3940,7 @@ if (tiled_prefill &&
                                     (const __half*) vsc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             }
                         } else {
                             if (q_rotated) {
@@ -3890,7 +3958,7 @@ if (tiled_prefill &&
                                     (const __half*) vsc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             } else {
                                 k_attn_part4<false, false><<<
                             dim3(nc, nt * H),
@@ -3906,7 +3974,7 @@ if (tiled_prefill &&
                                     (const __half*) vsc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                             }
                         }
                     } else if (kv_mode == KV_INT8) {
@@ -3922,31 +3990,140 @@ if (tiled_prefill &&
                                 rows_mode ? nullptr : vsc[li],
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
-                                n_chunk, pacc, pm, pl, rs);
+                                n_chunk, partial, pm, pl, rs);
                     } else if (kv_mode == KV_FP16) {
                         k_attn_part16<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const __half*) kc[li],
                                                                          rows_mode ? nullptr : (const __half*) vc[li], dpos, t0, H, HKV, ctx,
-                                                                         1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                                                                         1.0f / sqrtf((float) HD), n_chunk, partial, pm, pl, rs);
                     } else {
                         k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
                                                                          rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, ctx,
-                                                                         1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                                                                         1.0f / sqrtf((float) HD), n_chunk, partial, pm, pl, rs);
                     }
                     if (defer &&
                         (kv_mode == KV_Q4 ||
                          kv_mode == KV_TURBO3)) {
                         k_attn_merge<true><<<
                             nt * H, HD, 0, st>>>(
-                                pacc, pm, pl, gate,
+                                partial, pm, pl, gate,
                                 dpos, t0, H, n_chunk,
                                 att, rs);
                     } else {
                         k_attn_merge<false><<<
                             nt * H, HD, 0, st>>>(
-                                pacc, pm, pl, gate,
+                                partial, pm, pl, gate,
                                 dpos, t0, H, n_chunk,
                                 att, rs);
                     }
+                    };
+
+
+
+                    auto run_attention = [&](bool defer) {
+
+                        static int pp_audits = 0;
+                        static int tg_audits = 0;
+
+                        int& audit_id =
+                            T > 1 ? pp_audits : tg_audits;
+
+                        if (!graph_mode &&
+                            scratch_audit_limit > 0 &&
+                            audit_id < scratch_audit_limit) {
+
+                            const size_t count =
+                                (size_t) nt * H * HD;
+
+                            float* dst =
+                                att + (size_t) t0 * H * HD;
+
+                            std::vector<float> ref(count);
+                            std::vector<float> test(count);
+
+                            run_attention_typed(defer, pacc);
+
+                            CK(cudaMemcpyAsync(
+                                ref.data(), dst,
+                                count * sizeof(float),
+                                cudaMemcpyDeviceToHost, st));
+
+                            CK(cudaStreamSynchronize(st));
+
+                            run_attention_typed(
+                                defer, pacc_half);
+
+                            CK(cudaMemcpyAsync(
+                                test.data(), dst,
+                                count * sizeof(float),
+                                cudaMemcpyDeviceToHost, st));
+
+                            CK(cudaStreamSynchronize(st));
+
+                            double sq = 0.0;
+                            double ref_sq = 0.0;
+                            double max_abs = 0.0;
+                            double max_ref = 0.0;
+                            size_t invalid = 0;
+
+                            for (size_t i = 0;
+                                 i < count; ++i) {
+
+                                if (!std::isfinite(ref[i]) ||
+                                    !std::isfinite(test[i])) {
+                                    ++invalid;
+                                    continue;
+                                }
+
+                                const double d =
+                                    (double) test[i] - ref[i];
+
+                                sq += d * d;
+
+                                ref_sq +=
+                                    (double) ref[i] * ref[i];
+
+                                max_abs = std::max(
+                                    max_abs, std::abs(d));
+
+                                max_ref = std::max(
+                                    max_ref,
+                                    std::abs((double) ref[i]));
+                            }
+
+                            ++audit_id;
+
+                            std::fprintf(stderr,
+                                "SCRATCH_AUDIT "
+                                "phase=%s id=%d layer=%d "
+                                "nt=%d nc=%d "
+                                "max_abs=%.9g max_ref=%.9g "
+                                "rel_l2=%.9g invalid=%zu\n",
+                                T > 1 ? "PP" : "TG",
+                                audit_id, (int) li,
+                                nt, nc,
+                                max_abs, max_ref,
+                                std::sqrt(
+                                    sq / std::max(
+                                        ref_sq, 1e-30)),
+                                invalid);
+
+                            // Restore the selected output.
+                            if (!scratch_fp16) {
+                                CK(cudaMemcpyAsync(
+                                    dst, ref.data(),
+                                    count * sizeof(float),
+                                    cudaMemcpyHostToDevice, st));
+
+                                CK(cudaStreamSynchronize(st));
+                            }
+
+                            return;
+                        }
+
+                        if (scratch_fp16)
+                            run_attention_typed(defer, pacc_half);
+                        else
+                            run_attention_typed(defer, pacc);
                     };
 
                     static int audit_count = 0;
