@@ -920,6 +920,195 @@ __global__ void k_attn_part_turbo3(const float* q, const uint8_t* kc, const uint
     }
 }
 
+
+// GQA: share packed K/V decoding across G query heads.
+// Q is already rotated. Output remains in the original basis.
+template<int G>
+__global__ void k_attn_part_turbo3_gqa(
+    const float* q,
+    const uint8_t* kc,
+    const uint8_t* vc,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx,
+    float scale, int n_chunk,
+    float* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[G][HD];
+    __shared__ float sc[G][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+    const int t = t0 + group / groups_per_token;
+    const int h0 = (group % groups_per_token) * G;
+    const int kvh = h0 / (H / HKV);
+
+    const int npos =
+        (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+
+    if (rs.kc) {
+        kc = (const uint8_t*) rs.kc[rs.slot[t]];
+        vc = (const uint8_t*) rs.vc[rs.slot[t]];
+    }
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+        qs[g][j] =
+            q[((size_t)t * H + h0 + g) * HD + j];
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[G];
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * ctx + p) * RB;
+
+        float a[G] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[G] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < G; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            scores[g] = a[g] * scale;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        const float m = block_max(scores[g], sh);
+
+        const float e =
+            p < npos ? expf(scores[g] - m) : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + c;
+
+        if (j == 0) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + ((size_t)kvh * ctx + p0) * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[G] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            acc[g] += sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + c;
+
+        pacc[o * HD + j] = ob[j];
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
@@ -1929,6 +2118,12 @@ struct Engine {
         const char* v = std::getenv(
             "STRATA_Q36_PRECOMPUTE_Q");
         return v && std::atoi(v) == 1;
+    }();
+
+    int gqa_group = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_GQA_GROUP");
+        return v && std::atoi(v) == 2 ? 2 : 1;
     }();
 
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
@@ -3228,7 +3423,27 @@ struct Engine {
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     
                     auto run_attention = [&](bool defer) {
-if (kv_mode == KV_TURBO3) {
+if (kv_mode == KV_TURBO3 &&
+                        q_rotated && !defer &&
+                        gqa_group == 2 &&
+                        HKV > 0 &&
+                        H % HKV == 0 &&
+                        (H / HKV) % 2 == 0 &&
+                        HD == 256) {
+
+                        k_attn_part_turbo3_gqa<2><<<
+                            dim3(nc, nt * (H / 2)),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+
+                    } else if (kv_mode == KV_TURBO3) {
                         if (defer) {
                             if (q_rotated) {
                                 k_attn_part_turbo3<true, true><<<
