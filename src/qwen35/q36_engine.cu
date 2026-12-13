@@ -2123,7 +2123,15 @@ struct Engine {
     int gqa_group = [] {
         const char* v = std::getenv(
             "STRATA_Q36_GQA_GROUP");
-        return v && std::atoi(v) == 2 ? 2 : 1;
+        if (!v) return 1;
+
+        if (std::string(v) == "auto")
+            return 0;
+
+        const int g = std::atoi(v);
+
+        return (g == 2 || g == 4 || g == 8)
+            ? g : 1;
     }();
 
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
@@ -3422,16 +3430,54 @@ struct Engine {
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     
+                    int active_gqa = gqa_group;
+
+                    if (active_gqa == 0) {
+                        if (nc <= 2)
+                            active_gqa = 2;
+                        else if (nt >= 8 && nc >= 8)
+                            active_gqa = 8;
+                        else if (nc >= 128)
+                            active_gqa = 8;
+                        else
+                            active_gqa = 4;
+                    }
+
                     auto run_attention = [&](bool defer) {
 if (kv_mode == KV_TURBO3 &&
                         q_rotated && !defer &&
-                        gqa_group == 2 &&
+                        active_gqa > 1 &&
                         HKV > 0 &&
                         H % HKV == 0 &&
-                        (H / HKV) % 2 == 0 &&
+                        (H / HKV) % active_gqa == 0 &&
                         HD == 256) {
 
-                        k_attn_part_turbo3_gqa<2><<<
+                        if (active_gqa == 8) {
+                            k_attn_part_turbo3_gqa<8><<<
+                            dim3(nc, nt * (H / 8)),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                        } else if (active_gqa == 4) {
+                            k_attn_part_turbo3_gqa<4><<<
+                            dim3(nc, nt * (H / 4)),
+                            kChunkCells, 0, st>>>(
+                                q,
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) kc[li],
+                                rows_mode ? nullptr :
+                                    (const uint8_t*) vc[li],
+                                dpos, t0, H, HKV, ctx,
+                                1.0f / sqrtf((float) HD),
+                                n_chunk, pacc, pm, pl, rs);
+                        } else {
+                            k_attn_part_turbo3_gqa<2><<<
                             dim3(nc, nt * (H / 2)),
                             kChunkCells, 0, st>>>(
                                 q,
@@ -3442,6 +3488,7 @@ if (kv_mode == KV_TURBO3 &&
                                 dpos, t0, H, HKV, ctx,
                                 1.0f / sqrtf((float) HD),
                                 n_chunk, pacc, pm, pl, rs);
+                        }
 
                     } else if (kv_mode == KV_TURBO3) {
                         if (defer) {
