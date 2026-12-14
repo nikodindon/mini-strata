@@ -1,4 +1,5 @@
 #include "strata/qwen35/paged_slabs.cuh"
+#include "strata/qwen35/progressive_tiered_kv.cuh"
 // src/qwen35/q36_engine.cu - strata-q36: the engine path for Qwen3.6-35B-A3B (GGUF architecture qwen35moe),
 // NEW-MODELS-PLAN.md T1.  A driver of its own beside Flash-Next's (generate/verify/prefill stay untouched, so the
 // Flash-Next identity gate cannot move), built from Strata's kernels:
@@ -3999,6 +4000,39 @@ struct Engine {
         return v && std::atoi(v)==1;
     }();
 
+
+    const bool hybrid_kv = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_HYBRID_KV");
+        return v && std::atoi(v)==1;
+    }();
+
+    const int kv_stream_pp = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_KV_STREAM_PP");
+        return v
+            ? std::max(1,std::min(64,std::atoi(v)))
+            : 32;
+    }();
+
+    const int kv_stream_tg = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_KV_STREAM_TG");
+        return v
+            ? std::max(1,std::min(64,std::atoi(v)))
+            : 16;
+    }();
+
+    std::unique_ptr<
+        strata::qwen35::tiered::ProgressiveTieredKV
+    > tiered_kv;
+
+    uint8_t* kv_stage_k = nullptr;
+    uint8_t* kv_stage_v = nullptr;
+
+    const uint8_t** kv_stage_kt = nullptr;
+    const uint8_t** kv_stage_vt = nullptr;
+
     std::unique_ptr<PagedSlabs> paged;
     std::vector<int> paged_layer;
 
@@ -4575,6 +4609,13 @@ struct Engine {
             std::min<int64_t>((int64_t) T, split_rows));   // 64 query tokens per attention batch
 
 
+
+        if (hybrid_kv && !paged_kv) {
+            std::fprintf(stderr,
+                "HYBRID_KV: requires STRATA_Q36_PAGED_KV=1\n");
+            std::exit(2);
+        }
+
         if (window_budget > 0 &&
             (scratch_fp16 || scratch_audit_limit > 0 ||
              kv_mode != KV_TURBO3 ||
@@ -4618,14 +4659,87 @@ struct Engine {
                     L.attn ? n_attn++ : -1);
             }
 
-            paged=std::make_unique<PagedSlabs>(
-                ctx,n_attn,paged_limit,64);
+            if (hybrid_kv) {
 
-            std::fprintf(stderr,
-                "PAGED_KV: logical=%d "
-                "layers=%d limit_pages=%d "
-                "initial_payload=0\n",
-                ctx,n_attn,paged->limit);
+                using KV = strata::qwen35::tiered::ProgressiveTieredKV;
+
+                const int cap =
+                    std::min(n_chunk,paged_limit);
+
+                const int stage_pages =
+                    std::max(kv_stream_pp,kv_stream_tg);
+
+                if (n_attn != KV::LAYERS ||
+                    cap < (std::min(ctx,tmax)+510)/256) {
+
+                    std::fprintf(stderr,
+                        "HYBRID_KV: invalid geometry "
+                        "or resident capacity too small\n");
+
+                    std::exit(2);
+                }
+
+                tiered_kv=std::make_unique<KV>(
+                    n_chunk,cap);
+
+                kv_stage_k=dalloc_t<uint8_t>(
+                    (size_t)stage_pages*KV::HALF);
+
+                kv_stage_v=dalloc_t<uint8_t>(
+                    (size_t)stage_pages*KV::HALF);
+
+                kv_stage_kt=dalloc_t<const uint8_t*>(
+                    n_chunk);
+
+                kv_stage_vt=dalloc_t<const uint8_t*>(
+                    n_chunk);
+
+                std::vector<const uint8_t*> hk(n_chunk);
+                std::vector<const uint8_t*> hv(n_chunk);
+
+                for(int p=0;p<n_chunk;++p) {
+
+                    hk[p]=kv_stage_k+
+                        (size_t)(p%stage_pages)*KV::HALF;
+
+                    hv[p]=kv_stage_v+
+                        (size_t)(p%stage_pages)*KV::HALF;
+                }
+
+                CK(cudaDeviceSynchronize());
+
+                CK(cudaMemcpy(
+                    kv_stage_kt,hk.data(),
+                    hk.size()*sizeof(uint8_t*),
+                    cudaMemcpyHostToDevice));
+
+                CK(cudaMemcpy(
+                    kv_stage_vt,hv.data(),
+                    hv.size()*sizeof(uint8_t*),
+                    cudaMemcpyHostToDevice));
+
+                std::fprintf(stderr,
+                    "HYBRID_KV: logical=%d "
+                    "layers=%d resident_pages=%d "
+                    "gpu_payload=%.3f MiB "
+                    "staging=%.3f MiB "
+                    "host_max=%.3f MiB\n",
+                    ctx,n_attn,cap,
+                    cap*KV::PB/1048576.0,
+                    2.0*stage_pages*KV::HALF/1048576.0,
+                    (n_chunk-cap)*KV::PB/1048576.0);
+
+            } else {
+
+                paged=std::make_unique<PagedSlabs>(
+                    ctx,n_attn,paged_limit,64);
+
+                std::fprintf(stderr,
+                    "PAGED_KV: logical=%d "
+                    "layers=%d limit_pages=%d "
+                    "initial_payload=0\n",
+                    ctx,n_attn,paged->limit);
+            }
         }
 
         const size_t full_cells =
@@ -4765,11 +4879,13 @@ struct Engine {
                 if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
-                    {paged_kv
-                         ? std::min((size_t)ctx,
-                             (size_t)paged->limit*256)
-                         : (size_t)ctx,
-                     kv_tok, shared_tok,
+                    {hybrid_kv
+                         ? (size_t)ctx
+                         : (paged_kv
+                             ? std::min((size_t)ctx,
+                                 (size_t)paged->limit*256)
+                             : (size_t)ctx),
+                     hybrid_kv ? 0 : kv_tok, shared_tok,
                      per - kv_tok * (size_t) ctx,
                      fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
@@ -4843,7 +4959,9 @@ struct Engine {
 
     /// The recurrent state and the cache to a fresh sequence.
     void reset() {
-        if (paged_kv)
+        if (hybrid_kv)
+            tiered_kv->reset(paged_reset_release);
+        else if (paged_kv)
             paged->reset(paged_reset_release);
 
         const auto& g = m->g;
@@ -5289,8 +5407,12 @@ struct Engine {
                     kThreads, 0, st>>>(
                         qg,kx,vx,
                         L.q_norm,L.k_norm,q,gate,
-                        paged->ktable(al),
-                        paged->vtable(al),
+                        hybrid_kv
+                            ? tiered_kv->ktable(al)
+                            : paged->ktable(al),
+                        hybrid_kv
+                            ? tiered_kv->vtable(al)
+                            : paged->vtable(al),
                         H,HKV,HD,m->n_rot,dpos,ctx,
                         m->rope_base,m->eps,d_delta,
                         mtab_now,rs);
@@ -5500,6 +5622,160 @@ struct Engine {
 
                         static bool direct_logged = false;
                         static bool window_logged = false;
+
+
+                        if (hybrid_kv) {
+
+                            using KV =
+                                strata::qwen35::tiered::
+                                    ProgressiveTieredKV;
+
+                            const int al=paged_layer[li];
+
+                            const int stage_pages=
+                                std::max(
+                                    kv_stream_pp,
+                                    kv_stream_tg);
+
+                            const int stream_win=
+                                std::min(
+                                    win,
+                                    T==1
+                                        ? kv_stream_tg
+                                        : kv_stream_pp);
+
+                            const int host_end=
+                                std::min(
+                                    nc,tiered_kv->evicted);
+
+                            if (stream_win<1 || al<0) {
+
+                                std::fprintf(stderr,
+                                    "HYBRID_KV: invalid "
+                                    "attention geometry\n");
+
+                                std::exit(2);
+                            }
+
+                            static bool logged=false;
+
+                            if (host_end>0 && !logged) {
+
+                                std::fprintf(stderr,
+                                    "HYBRID_ATTENTION: "
+                                    "nt=%d nc=%d "
+                                    "host_pages=%d "
+                                    "window=%d tiled=%d\n",
+                                    nt,nc,host_end,
+                                    stream_win,(int)tiled);
+
+                                logged=true;
+                            }
+
+                            for(int c0=0;c0<nc;) {
+
+                                int count=
+                                    std::min(
+                                        stream_win,nc-c0);
+
+                                const uint8_t* const* kt;
+                                const uint8_t* const* vt;
+
+                                if(c0<host_end) {
+
+                                    const int slot=
+                                        c0%stage_pages;
+
+                                    // Do not cross a host
+                                    // slab or staging boundary.
+
+                                    count=std::min(
+                                        count,host_end-c0);
+
+                                    count=std::min(
+                                        count,
+                                        KV::SLAB-c0%KV::SLAB);
+
+                                    count=std::min(
+                                        count,
+                                        stage_pages-slot);
+
+                                    const uint8_t* src=
+                                        tiered_kv->host_layer(
+                                            c0,al);
+
+                                    CK(cudaMemcpy2DAsync(
+                                        kv_stage_k+
+                                            (size_t)slot*KV::HALF,
+                                        KV::HALF,
+                                        src,
+                                        KV::LAYER,
+                                        KV::HALF,count,
+                                        cudaMemcpyHostToDevice,
+                                        st));
+
+                                    CK(cudaMemcpy2DAsync(
+                                        kv_stage_v+
+                                            (size_t)slot*KV::HALF,
+                                        KV::HALF,
+                                        src+KV::HALF,
+                                        KV::LAYER,
+                                        KV::HALF,count,
+                                        cudaMemcpyHostToDevice,
+                                        st));
+
+                                    kt=kv_stage_kt;
+                                    vt=kv_stage_vt;
+
+                                } else {
+
+                                    kt=tiered_kv->ktable(al);
+                                    vt=tiered_kv->vtable(al);
+                                }
+
+                                if(tiled) {
+
+                                    k_attn_part_turbo3_tiled_window_paged<4,2>
+                                        <<<dim3(count,nt*H/8),
+                                           256,0,st>>>(
+                                            q,kt,vt,
+                                            dpos,t0,H,HKV,
+                                            ctx,nt,
+                                            1.f/sqrtf((float)HD),
+                                            stream_win,c0,
+                                            pacc,pm,pl,rs);
+
+                                } else {
+
+                                    k_attn_part_turbo3_gqa_window_paged<8>
+                                        <<<dim3(count,nt*H/8),
+                                           256,0,st>>>(
+                                            q,kt,vt,
+                                            dpos,t0,H,HKV,
+                                            ctx,
+                                            1.f/sqrtf((float)HD),
+                                            stream_win,c0,
+                                            pacc,pm,pl,rs);
+                                }
+
+                                k_window_merge
+                                    <<<nt*H,HD,0,st>>>(
+                                        pacc,pm,pl,dpos,t0,H,
+                                        c0,stream_win,count,
+                                        window_acc,
+                                        window_m,window_l);
+
+                                c0+=count;
+                            }
+
+                            k_window_finish
+                                <<<nt*H,HD,0,st>>>(
+                                    window_acc,window_l,
+                                    gate,t0,H,att);
+
+                            // Skip the old resident dispatch.
+                            continue;
+                        }
 
                         if (nc <= win) {
 
@@ -6412,7 +6688,53 @@ if (tiled_prefill &&
     /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
 
-        if (paged_kv &&
+        if (hybrid_kv) {
+
+            if (graph_mode || verify || rows_mode ||
+                p0 != tiered_kv->committed ||
+                p0 < 0 || p0 > ctx ||
+                T < 1 || T > ctx-p0) {
+
+                std::fprintf(stderr,
+                    "HYBRID_KV: invalid forward request\n");
+
+                std::exit(2);
+            }
+
+            const int old=tiered_kv->evicted;
+
+            if (!tiered_kv->prepare((int)(p0+T))) {
+
+                std::fprintf(stderr,
+                    "HYBRID_KV: prepare refused "
+                    "pos=%lld rows=%d\n",
+                    (long long)p0,T);
+
+                std::exit(2);
+            }
+
+            if (old!=tiered_kv->evicted) {
+
+                static int reports=0;
+
+                if (reports++<8 ||
+                    tiered_kv->evicted%64==0) {
+
+                    std::fprintf(stderr,
+                        "HYBRID_GROW: end=%lld "
+                        "host_pages=%d gpu_pages=%d "
+                        "slabs=%zu\n",
+                        (long long)(p0+T),
+                        tiered_kv->evicted,
+                        tiered_kv->written-
+                            tiered_kv->evicted,
+                        tiered_kv->slabs.size());
+                }
+            }
+        }
+
+
+        if (paged_kv && !hybrid_kv &&
             (graph_mode || verify || rows_mode ||
              p0 < 0 || T < 1 ||
              p0 > ctx || T > ctx-p0 ||
@@ -6450,6 +6772,13 @@ if (tiled_prefill &&
                   last ? hmain : h);
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+
+        if (hybrid_kv) {
+
+            CK(cudaGetLastError());
+
+            tiered_kv->commit((int)(p0+T));
+        }
     }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
@@ -7117,7 +7446,19 @@ if (tiled_prefill &&
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
 
-        if (paged_kv) {
+        if (hybrid_kv &&
+            (use_graph || rows_mode ||
+             pos < 0 || pos > ctx ||
+             n < 0 || n > ctx-pos)) {
+
+            std::fprintf(stderr,
+                "HYBRID_KV: invalid process request\n");
+
+            std::exit(2);
+        }
+
+
+        if (paged_kv && !hybrid_kv) {
 
             if (use_graph || rows_mode ||
                 pos < 0 || pos > ctx ||
@@ -7568,7 +7909,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
 
     const size_t paged_reserve =
-        E.paged_kv
+        (E.paged_kv && !E.hybrid_kv)
         ? (size_t) E.paged->limit *
             E.paged->page_bytes()
             + ((size_t)24 << 20)
@@ -8923,7 +9264,26 @@ int strata::qwen35::run(int argc, char** argv) {
             * n_attn *
             (size_t) ctx;
 
-        if (E.paged_kv) {
+        if (E.hybrid_kv) {
+
+            using KV =
+                strata::qwen35::tiered::ProgressiveTieredKV;
+
+            std::fprintf(stderr,
+                "KV: format=%s, mode=hybrid, "
+                "logical_context=%d, "
+                "attention_layers=%zu, "
+                "resident_limit=%d tokens, "
+                "gpu_payload=%.3f MiB, "
+                "logical_max=%.3f MiB\n",
+                E.kv_name(),ctx,n_attn,
+                std::min(
+                    ctx,E.tiered_kv->capacity*256),
+                E.tiered_kv->capacity*
+                    KV::PB/1048576.0,
+                (double)bytes/(1<<20));
+
+        } else if (E.paged_kv) {
             std::fprintf(stderr,
                 "KV: format=%s, logical_context=%d, "
                 "attention_layers=%zu, "
