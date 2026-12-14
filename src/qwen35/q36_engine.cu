@@ -4033,6 +4033,10 @@ struct Engine {
     const uint8_t** kv_stage_kt = nullptr;
     const uint8_t** kv_stage_vt = nullptr;
 
+    const uint8_t** kv_mix_kt = nullptr;
+    const uint8_t** kv_mix_vt = nullptr;
+
+
     std::unique_ptr<PagedSlabs> paged;
     std::vector<int> paged_layer;
 
@@ -4693,6 +4697,13 @@ struct Engine {
 
                 kv_stage_vt=dalloc_t<const uint8_t*>(
                     n_chunk);
+
+                kv_mix_kt=dalloc_t<const uint8_t*>(
+                    n_chunk);
+
+                kv_mix_vt=dalloc_t<const uint8_t*>(
+                    n_chunk);
+
 
                 std::vector<const uint8_t*> hk(n_chunk);
                 std::vector<const uint8_t*> hv(n_chunk);
@@ -5672,37 +5683,50 @@ struct Engine {
                                 logged=true;
                             }
 
+
                             for(int c0=0;c0<nc;) {
 
-                                int count=
+                                // Fixed logical partition:
+                                // independent of KV residency.
+
+                                const int count=
                                     std::min(
                                         stream_win,nc-c0);
+
+                                const int stop=c0+count;
+
+                                const int host_count=
+                                    std::max(
+                                        0,
+                                        std::min(stop,host_end)
+                                        -c0);
+
+                                const int gpu_count=
+                                    count-host_count;
 
                                 const uint8_t* const* kt;
                                 const uint8_t* const* vt;
 
-                                if(c0<host_end) {
+                                // Transfer only the host prefix.
+                                // Split DMA at slab and staging
+                                // boundaries, not the reduction.
+
+                                for(int j=0;j<host_count;) {
+
+                                    const int page=c0+j;
 
                                     const int slot=
-                                        c0%stage_pages;
+                                        page%stage_pages;
 
-                                    // Do not cross a host
-                                    // slab or staging boundary.
-
-                                    count=std::min(
-                                        count,host_end-c0);
-
-                                    count=std::min(
-                                        count,
-                                        KV::SLAB-c0%KV::SLAB);
-
-                                    count=std::min(
-                                        count,
-                                        stage_pages-slot);
+                                    const int n=std::min({
+                                        host_count-j,
+                                        KV::SLAB-page%KV::SLAB,
+                                        stage_pages-slot
+                                    });
 
                                     const uint8_t* src=
                                         tiered_kv->host_layer(
-                                            c0,al);
+                                            page,al);
 
                                     CK(cudaMemcpy2DAsync(
                                         kv_stage_k+
@@ -5710,7 +5734,7 @@ struct Engine {
                                         KV::HALF,
                                         src,
                                         KV::LAYER,
-                                        KV::HALF,count,
+                                        KV::HALF,n,
                                         cudaMemcpyHostToDevice,
                                         st));
 
@@ -5720,17 +5744,86 @@ struct Engine {
                                         KV::HALF,
                                         src+KV::HALF,
                                         KV::LAYER,
-                                        KV::HALF,count,
+                                        KV::HALF,n,
                                         cudaMemcpyHostToDevice,
                                         st));
+
+                                    j+=n;
+                                }
+
+                                if(host_count==0) {
+
+                                    // Entire window in VRAM.
+
+                                    kt=tiered_kv->ktable(al);
+                                    vt=tiered_kv->vtable(al);
+
+                                } else if(gpu_count==0) {
+
+                                    // Entire window staged.
 
                                     kt=kv_stage_kt;
                                     vt=kv_stage_vt;
 
                                 } else {
 
-                                    kt=tiered_kv->ktable(al);
-                                    vt=tiered_kv->vtable(al);
+                                    // Mixed window: combine the
+                                    // two device pointer tables.
+
+                                    const int g0=c0+host_count;
+
+                                    const size_t hb=
+                                        (size_t)host_count*
+                                        sizeof(uint8_t*);
+
+                                    const size_t gb=
+                                        (size_t)gpu_count*
+                                        sizeof(uint8_t*);
+
+                                    CK(cudaMemcpyAsync(
+                                        kv_mix_kt+c0,
+                                        kv_stage_kt+c0,
+                                        hb,
+                                        cudaMemcpyDeviceToDevice,
+                                        st));
+
+                                    CK(cudaMemcpyAsync(
+                                        kv_mix_vt+c0,
+                                        kv_stage_vt+c0,
+                                        hb,
+                                        cudaMemcpyDeviceToDevice,
+                                        st));
+
+                                    CK(cudaMemcpyAsync(
+                                        kv_mix_kt+g0,
+                                        tiered_kv->ktable(al)+g0,
+                                        gb,
+                                        cudaMemcpyDeviceToDevice,
+                                        st));
+
+                                    CK(cudaMemcpyAsync(
+                                        kv_mix_vt+g0,
+                                        tiered_kv->vtable(al)+g0,
+                                        gb,
+                                        cudaMemcpyDeviceToDevice,
+                                        st));
+
+                                    kt=kv_mix_kt;
+                                    vt=kv_mix_vt;
+
+                                    static bool mixed_logged=false;
+
+                                    if(!mixed_logged) {
+
+                                        std::fprintf(stderr,
+                                            "HYBRID_COMPOSITE: "
+                                            "start=%d count=%d "
+                                            "host=%d gpu=%d\n",
+                                            c0,count,
+                                            host_count,gpu_count);
+
+                                        mixed_logged=true;
+                                    }
                                 }
 
                                 if(tiled) {
