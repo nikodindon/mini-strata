@@ -1,3 +1,4 @@
+#include "strata/qwen35/paged_slabs.cuh"
 // src/qwen35/q36_engine.cu - strata-q36: the engine path for Qwen3.6-35B-A3B (GGUF architecture qwen35moe),
 // NEW-MODELS-PLAN.md T1.  A driver of its own beside Flash-Next's (generate/verify/prefill stay untouched, so the
 // Flash-Next identity gate cannot move), built from Strata's kernels:
@@ -1937,6 +1938,966 @@ __global__ void k_window_finish(
 }
 
 
+__global__ void k_attn_prep_turbo3_paged(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+                                   float* q, float* gate, uint8_t* const* kpages, uint8_t* const* vpages, int H, int HKV,
+                                   int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
+                                   const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
+    __shared__ float sh[kThreads];
+    __shared__ float buf[256], kb[256], vb[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
+    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    const bool isq = head < H;
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
+        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else {
+        const int kh = head - H, lane = i & 31;
+        kb[i] = v;
+        vb[i] = vx[((size_t) t * HKV + kh) * HD + i];
+        // rotated like fp4: the query the same way (<Hq,Hk> = <q,k>), the output rotated back on the way out
+        fwht256_row(kb);
+        fwht256_row(vb);
+        const int page = pos / kChunkCells;
+        const int cell = pos % kChunkCells;
+
+        uint8_t* kc = kpages[page];
+        uint8_t* vc = vpages[page];
+
+        const size_t row =
+            ((size_t)kh * kChunkCells + cell)
+            * (size_t)(HD / 32);   // one block per 32 values
+        uint8_t* pk = kc + row * 14;
+        uint8_t* pv = vc + row * 14;
+        const int b = i >> 5;
+        // K first, its stream dropped before V's is built: only one 128-bit accumulator live at a time (STACK 0)
+        {
+            float amax = fabsf(kb[i]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (lane == 0) *(__half*) (pk + b * 14) = __float2half_rn(amax / 0.875f);
+            const Turbo3Bits acc = turbo3_acc_q36(kb[i], lane, amax);
+            const unsigned long long lo = acc.lo, hi = acc.hi;
+            if (lane < 12) pk[b * 14 + 2 + lane] = turbo3_byte(lo, hi, lane);
+        }
+        {
+            float amax = fabsf(vb[i]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (lane == 0) *(__half*) (pv + b * 14) = __float2half_rn(amax / 0.875f);
+            const Turbo3Bits acc = turbo3_acc_q36(vb[i], lane, amax);
+            const unsigned long long lo = acc.lo, hi = acc.hi;
+            if (lane < 12) pv[b * 14 + 2 + lane] = turbo3_byte(lo, hi, lane);
+        }
+    }
+}
+
+template<int G, typename AccT = float>
+__global__ void k_attn_part_turbo3_gqa_paged(
+    const float* q,
+    const uint8_t* const* kpages,
+    const uint8_t* const* vpages,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx,
+    float scale, int n_chunk,
+    AccT* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[G][HD];
+    __shared__ float sc[G][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+    const int t = t0 + group / groups_per_token;
+    const int h0 = (group % groups_per_token) * G;
+    const int kvh = h0 / (H / HKV);
+
+    const int npos =
+        (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const uint8_t* kc = kpages[c];
+    const uint8_t* vc = vpages[c];
+
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+        qs[g][j] =
+            q[((size_t)t * H + h0 + g) * HD + j];
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[G];
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * kChunkCells + j) * RB;
+
+        float a[G] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[G] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < G; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            scores[g] = a[g] * scale;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        const float m = block_max(scores[g], sh);
+
+        const float e =
+            p < npos ? expf(scores[g] - m) : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + c;
+
+        if (j == 0) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    __syncthreads();
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + (size_t)kvh * kChunkCells * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[G] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            acc[g] += sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + c;
+
+        q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
+template<int G, int R, typename AccT = float>
+__global__ void k_attn_part_turbo3_tiled_fast_paged(
+    const float* q,
+    const uint8_t* const* kpages,
+    const uint8_t* const* vpages,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx, int nt,
+    float scale, int n_chunk,
+    AccT* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int N = G * R;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[N][HD];
+    __shared__ float sc[N][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+
+    const int tile = group / groups_per_token;
+    const int tr = tile * R;
+    const int t = t0 + tr;
+
+    const int h0 =
+        (group % groups_per_token) * G;
+
+    const int kvh = h0 / (H / HKV);
+
+    const int valid_r = min(R, nt - tr);
+
+    if (valid_r <= 0) return;
+
+    // Single contiguous sequence only.
+    const int first_limit = *pos0 + t + 1;
+    const int npos = first_limit + valid_r - 1;
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const uint8_t* kc = kpages[c];
+    const uint8_t* vc = vpages[c];
+
+
+    const bool full_tile =
+        valid_r == R &&
+        p0 + kChunkCells <= first_limit;
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+        const int r = g / G;
+        const int h = h0 + g % G;
+
+        qs[g][j] = r < valid_r
+            ? q[((size_t)(t+r)*H+h)*HD+j]
+            : 0.f;
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[N];
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * kChunkCells + j) * RB;
+
+        float a[N] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[N] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < N; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < N; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            scores[g] =
+                g / G < valid_r &&
+                p < first_limit + g / G
+                ? a[g] * scale
+                : -INFINITY;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        const int r = g / G;
+        const int limit = first_limit + r;
+
+        const bool active =
+            r < valid_r && p0 < limit;
+
+        const float m =
+            block_max(scores[g], sh);
+
+        const float e =
+            active && p < limit
+            ? expf(scores[g] - m)
+            : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + c;
+
+        if (j == 0 && active) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    __syncthreads();
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + (size_t)kvh * kChunkCells * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[N] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    if (full_tile) {
+    for (int k = 0; k < kChunkCells; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            acc[g] +=
+                sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    } else {
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g) {
+            if (g / G < valid_r &&
+                p0 + k < first_limit + g / G) {
+                acc[g] +=
+                    sc[g][k] * vs * vcode * 0.25f;
+            }
+        }
+    }
+
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + c;
+
+        if (g / G < valid_r &&
+            p0 < first_limit + g / G) {
+            q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
+        }
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
+template<int G, typename AccT = float>
+__global__ void k_attn_part_turbo3_gqa_window_paged(
+    const float* q,
+    const uint8_t* const* kpages,
+    const uint8_t* const* vpages,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx,
+    float scale, int n_chunk, int chunk0,
+    AccT* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[G][HD];
+    __shared__ float sc[G][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x + chunk0;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+    const int t = t0 + group / groups_per_token;
+    const int h0 = (group % groups_per_token) * G;
+    const int kvh = h0 / (H / HKV);
+
+    const int npos =
+        (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const uint8_t* kc = kpages[c];
+    const uint8_t* vc = vpages[c];
+
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+        qs[g][j] =
+            q[((size_t)t * H + h0 + g) * HD + j];
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[G];
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * kChunkCells + j) * RB;
+
+        float a[G] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[G] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < G; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            scores[g] = a[g] * scale;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        const float m = block_max(scores[g], sh);
+
+        const float e =
+            p < npos ? expf(scores[g] - m) : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        if (j == 0) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    __syncthreads();
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + (size_t)kvh * kChunkCells * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[G] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+            acc[g] += sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(t - t0) * H + h0 + g;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
+template<int G, int R, typename AccT = float>
+__global__ void k_attn_part_turbo3_tiled_window_paged(
+    const float* q,
+    const uint8_t* const* kpages,
+    const uint8_t* const* vpages,
+    const int32_t* pos0,
+    int t0, int H, int HKV, int ctx, int nt,
+    float scale, int n_chunk, int chunk0,
+    AccT* pacc, float* pm, float* pl,
+    RowSel rs) {
+
+    constexpr int HD = 256;
+    constexpr int N = G * R;
+    constexpr int RB = (HD / 32) * 14;
+
+    __shared__ float qs[N][HD];
+    __shared__ float sc[N][kChunkCells];
+    __shared__ float sh[kThreads];
+    __shared__ float ob[HD];
+
+    const int c = blockIdx.x + chunk0;
+    const int group = blockIdx.y;
+    const int groups_per_token = H / G;
+
+
+    const int tile = group / groups_per_token;
+    const int tr = tile * R;
+    const int t = t0 + tr;
+
+    const int h0 =
+        (group % groups_per_token) * G;
+
+    const int kvh = h0 / (H / HKV);
+
+    const int valid_r = min(R, nt - tr);
+
+    if (valid_r <= 0) return;
+
+    // Single contiguous sequence only.
+    const int first_limit = *pos0 + t + 1;
+    const int npos = first_limit + valid_r - 1;
+
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+
+    const uint8_t* kc = kpages[c];
+    const uint8_t* vc = vpages[c];
+
+
+    const bool full_tile =
+        valid_r == R &&
+        p0 + kChunkCells <= first_limit;
+
+    const int j = threadIdx.x;
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+        const int r = g / G;
+        const int h = h0 + g % G;
+
+        qs[g][j] = r < valid_r
+            ? q[((size_t)(t+r)*H+h)*HD+j]
+            : 0.f;
+    }
+
+    __syncthreads();
+
+    const int p = p0 + j;
+
+    float scores[N];
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g)
+        scores[g] = -INFINITY;
+
+    // K: decode each quantized value once,
+    // reuse it for G independent dot products.
+    if (p < npos) {
+
+        const uint8_t* kp =
+            kc + ((size_t)kvh * kChunkCells + j) * RB;
+
+        float a[N] = {};
+
+        for (int b = 0; b < HD / 32; ++b) {
+
+            const uint8_t* blk = kp + b * 14;
+
+            const float bs =
+                __half2float(*(const __half*)blk);
+
+            const uint8_t* qs3 = blk + 2;
+
+            float part[N] = {};
+
+            for (int v = 0; v < 32; ++v) {
+
+                const float code =
+                    (float)turbo3_code(qs3,v) - 3.5f;
+
+                #pragma unroll
+                for (int g = 0; g < N; ++g) {
+                    part[g] +=
+                        qs[g][b * 32 + v]
+                        * code * 0.25f;
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < N; ++g)
+                a[g] += part[g] * bs;
+        }
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            scores[g] =
+                g / G < valid_r &&
+                p < first_limit + g / G
+                ? a[g] * scale
+                : -INFINITY;
+    }
+
+    // Preserve the original reduction order
+    // independently for each query head.
+
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        const int r = g / G;
+        const int limit = first_limit + r;
+
+        const bool active =
+            r < valid_r && p0 < limit;
+
+        const float m =
+            block_max(scores[g], sh);
+
+        const float e =
+            active && p < limit
+            ? expf(scores[g] - m)
+            : 0.f;
+
+        sc[g][j] = e;
+
+        const float l = block_sum(e, sh);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        if (j == 0 && active) {
+            pm[o] = m;
+            pl[o] = l;
+        }
+    }
+
+    __syncthreads();
+    const int n = min(kChunkCells, npos - p0);
+
+    const uint8_t* vp =
+        vc + (size_t)kvh * kChunkCells * RB;
+
+    const int vb = j >> 5;
+    const int vbit = 3 * (j & 31);
+
+    const int byte =
+        vb * 14 + 2 + (vbit >> 3);
+
+    const int shift = vbit & 7;
+
+    float acc[N] = {};
+
+    // V: one packed read/decode,
+    // G independent weighted accumulators.
+    if (full_tile) {
+    for (int k = 0; k < kChunkCells; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g)
+            acc[g] +=
+                sc[g][k] * vs * vcode * 0.25f;
+    }
+
+    } else {
+    for (int k = 0; k < n; ++k) {
+
+        const uint8_t* blk =
+            vp + (size_t)k * RB;
+
+        int code = blk[byte] >> shift;
+
+        if (shift > 5)
+            code |= blk[byte + 1] << (8 - shift);
+
+        code &= 7;
+
+        const float vs =
+            __half2float(
+                *(const __half*)(blk + vb * 14));
+
+        const float vcode = (float)code - 3.5f;
+
+        #pragma unroll
+        for (int g = 0; g < N; ++g) {
+            if (g / G < valid_r &&
+                p0 + k < first_limit + g / G) {
+                acc[g] +=
+                    sc[g][k] * vs * vcode * 0.25f;
+            }
+        }
+    }
+
+    }
+
+    // Keep the historical inverse Hadamard
+    // and original partial-output layout.
+    #pragma unroll
+    for (int g = 0; g < N; ++g) {
+
+        ob[j] = acc[g];
+        fwht256_row(ob);
+
+        const size_t row =
+            (size_t)(tr + g / G) * H
+            + h0 + g % G;
+
+        const size_t o = row * n_chunk + blockIdx.x;
+
+        if (g / G < valid_r &&
+            p0 < first_limit + g / G) {
+            q36_store_partial(pacc + o * HD + j, ob[j], pl[o]);
+        }
+
+        // All threads must finish reading ob
+        // before another head overwrites it.
+        __syncthreads();
+    }
+}
+
 template<typename AccT = float>
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, AccT* pacc, float* pm, float* pl, RowSel rs) {
@@ -3019,6 +3980,28 @@ struct Engine {
         return v ? std::max(1, std::atoi(v)) : 64;
     }();
 
+
+    const bool paged_kv = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_PAGED_KV");
+        return v && std::atoi(v)==1;
+    }();
+
+    const int paged_limit = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_KV_MAX_RESIDENT_PAGES");
+        return v ? std::max(1,std::atoi(v)) : 128;
+    }();
+
+    const bool paged_reset_release = [] {
+        const char* v = std::getenv(
+            "STRATA_Q36_KV_RESET_RELEASE");
+        return v && std::atoi(v)==1;
+    }();
+
+    std::unique_ptr<PagedSlabs> paged;
+    std::vector<int> paged_layer;
+
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;
         std::vector<float*> ksc, vsc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
@@ -3223,9 +4206,9 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.kc.push_back(paged_kv ? nullptr : alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
                 ss.ksc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
-                ss.vc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.vc.push_back(paged_kv ? nullptr : alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
                 ss.vsc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
@@ -3239,9 +4222,9 @@ struct Engine {
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.kc.push_back(paged_kv ? nullptr : alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
             ss.ksc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
-            ss.vc.push_back(alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.vc.push_back(paged_kv ? nullptr : alloc_kv((size_t) g.n_head_kv * ctx * g.head_dim));
             ss.vsc.push_back(alloc_kv_scale((size_t) g.n_head_kv * ctx));
         }
         ss.hlast = dalloc((size_t) g.n_embd);
@@ -3604,6 +4587,47 @@ struct Engine {
             std::exit(2);
         }
 
+
+        if (paged_kv) {
+
+            if (use_graph || window_budget <= 0 ||
+                window_audit_limit > 0 ||
+                scratch_audit_limit > 0 ||
+                kv_mode != KV_TURBO3 ||
+                !split_prefill_att ||
+                !precompute_q ||
+                deferred_hadamard ||
+                scratch_fp16 ||
+                n_sess != 1 ||
+                vision ||
+                m->has_mtp ||
+                g.n_head != 16 ||
+                g.n_head_kv != 2 ||
+                g.head_dim != 256 ||
+                gqa_group == 1) {
+
+                std::fprintf(stderr,
+                    "PAGED_KV: unsupported configuration\n");
+                std::exit(2);
+            }
+
+            int n_attn=0;
+
+            for (const Layer& L : m->layers) {
+                paged_layer.push_back(
+                    L.attn ? n_attn++ : -1);
+            }
+
+            paged=std::make_unique<PagedSlabs>(
+                ctx,n_attn,paged_limit,64);
+
+            std::fprintf(stderr,
+                "PAGED_KV: logical=%d "
+                "layers=%d limit_pages=%d "
+                "initial_payload=0\n",
+                ctx,n_attn,paged->limit);
+        }
+
         const size_t full_cells =
             (size_t) att_rows * n_chunk;
 
@@ -3741,7 +4765,13 @@ struct Engine {
                 if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
-                    {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
+                    {paged_kv
+                         ? std::min((size_t)ctx,
+                             (size_t)paged->limit*256)
+                         : (size_t)ctx,
+                     kv_tok, shared_tok,
+                     per - kv_tok * (size_t) ctx,
+                     fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
                      strata::qwen35::one_session_staging_counted(use_mmq, n_i8 > 0, use_pf, MMQ::built())
                          ? 2 * (max_layer + kMmqTail) : 0, T * Kp * N * 4 + T * Kp * 4});
@@ -3813,6 +4843,9 @@ struct Engine {
 
     /// The recurrent state and the cache to a fresh sequence.
     void reset() {
+        if (paged_kv)
+            paged->reset(paged_reset_release);
+
         const auto& g = m->g;
         for (size_t l = 0; l < conv.size(); ++l) {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
@@ -4247,7 +5280,22 @@ struct Engine {
                 rs.ksc = d_ksc_tab + li * n_sess;
                 rs.vsc = d_vsc_tab + li * n_sess;
             }
-            if (kv_mode == KV_TURBO3) {
+            if (paged_kv) {
+
+                const int al=paged_layer[li];
+
+                k_attn_prep_turbo3_paged<<<
+                    dim3(H + HKV, T),
+                    kThreads, 0, st>>>(
+                        qg,kx,vx,
+                        L.q_norm,L.k_norm,q,gate,
+                        paged->ktable(al),
+                        paged->vtable(al),
+                        H,HKV,HD,m->n_rot,dpos,ctx,
+                        m->rope_base,m->eps,d_delta,
+                        mtab_now,rs);
+
+            } else if (kv_mode == KV_TURBO3) {
                 k_attn_prep_turbo3<<<
                     dim3(H + HKV, T),
                     kThreads, 0, st>>>(
@@ -4465,6 +5513,17 @@ struct Engine {
                             }
 
                             if (tiled) {
+                                if (paged_kv) {
+                                k_attn_part_turbo3_tiled_fast_paged<4,2>
+                                    <<<dim3(nc,nt*H/8),
+                                       256,0,st>>>(
+                                        q,
+                                        paged->ktable(paged_layer[li]),
+                                        paged->vtable(paged_layer[li]),
+                                        dpos,t0,H,HKV,ctx,nt,
+                                        1.f/sqrtf((float)HD),
+                                        nc,pacc,pm,pl,rs);
+                                } else {
                                 k_attn_part_turbo3_tiled_fast<4,2>
                                     <<<dim3(nc,nt*H/8),
                                        256,0,st>>>(
@@ -4474,12 +5533,24 @@ struct Engine {
                                         dpos,t0,H,HKV,ctx,nt,
                                         1.f/sqrtf((float)HD),
                                         nc,pacc,pm,pl,rs);
+                                }
 
                             } else {
 
                                 // Keep adaptive GQA selection.
 
                                 if (active_gqa == 2) {
+                                    if (paged_kv) {
+                                    k_attn_part_turbo3_gqa_paged<2>
+                                        <<<dim3(nc,nt*H/2),
+                                           256,0,st>>>(
+                                            q,
+                                            paged->ktable(paged_layer[li]),
+                                            paged->vtable(paged_layer[li]),
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+                                    } else {
                                     k_attn_part_turbo3_gqa<2>
                                         <<<dim3(nc,nt*H/2),
                                            256,0,st>>>(
@@ -4489,8 +5560,20 @@ struct Engine {
                                             dpos,t0,H,HKV,ctx,
                                             1.f/sqrtf((float)HD),
                                             nc,pacc,pm,pl,rs);
+                                    }
 
                                 } else if (active_gqa == 4) {
+                                    if (paged_kv) {
+                                    k_attn_part_turbo3_gqa_paged<4>
+                                        <<<dim3(nc,nt*H/4),
+                                           256,0,st>>>(
+                                            q,
+                                            paged->ktable(paged_layer[li]),
+                                            paged->vtable(paged_layer[li]),
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+                                    } else {
                                     k_attn_part_turbo3_gqa<4>
                                         <<<dim3(nc,nt*H/4),
                                            256,0,st>>>(
@@ -4500,8 +5583,20 @@ struct Engine {
                                             dpos,t0,H,HKV,ctx,
                                             1.f/sqrtf((float)HD),
                                             nc,pacc,pm,pl,rs);
+                                    }
 
                                 } else if (active_gqa == 8) {
+                                    if (paged_kv) {
+                                    k_attn_part_turbo3_gqa_paged<8>
+                                        <<<dim3(nc,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            paged->ktable(paged_layer[li]),
+                                            paged->vtable(paged_layer[li]),
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            nc,pacc,pm,pl,rs);
+                                    } else {
                                     k_attn_part_turbo3_gqa<8>
                                         <<<dim3(nc,nt*H/8),
                                            256,0,st>>>(
@@ -4511,6 +5606,7 @@ struct Engine {
                                             dpos,t0,H,HKV,ctx,
                                             1.f/sqrtf((float)HD),
                                             nc,pacc,pm,pl,rs);
+                                    }
 
                                 } else {
                                     k_attn_part_turbo3<false,true>
@@ -4547,6 +5643,17 @@ struct Engine {
                                     std::min(win,nc-c0);
 
                                 if (tiled) {
+                                    if (paged_kv) {
+                                    k_attn_part_turbo3_tiled_window_paged<4,2>
+                                        <<<dim3(count,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            paged->ktable(paged_layer[li]),
+                                            paged->vtable(paged_layer[li]),
+                                            dpos,t0,H,HKV,ctx,nt,
+                                            1.f/sqrtf((float)HD),
+                                            win,c0,pacc,pm,pl,rs);
+                                    } else {
                                     k_attn_part_turbo3_tiled_window<4,2>
                                         <<<dim3(count,nt*H/8),
                                            256,0,st>>>(
@@ -4556,7 +5663,19 @@ struct Engine {
                                             dpos,t0,H,HKV,ctx,nt,
                                             1.f/sqrtf((float)HD),
                                             win,c0,pacc,pm,pl,rs);
+                                    }
                                 } else {
+                                    if (paged_kv) {
+                                    k_attn_part_turbo3_gqa_window_paged<8>
+                                        <<<dim3(count,nt*H/8),
+                                           256,0,st>>>(
+                                            q,
+                                            paged->ktable(paged_layer[li]),
+                                            paged->vtable(paged_layer[li]),
+                                            dpos,t0,H,HKV,ctx,
+                                            1.f/sqrtf((float)HD),
+                                            win,c0,pacc,pm,pl,rs);
+                                    } else {
                                     k_attn_part_turbo3_gqa_window<8>
                                         <<<dim3(count,nt*H/8),
                                            256,0,st>>>(
@@ -4566,6 +5685,7 @@ struct Engine {
                                             dpos,t0,H,HKV,ctx,
                                             1.f/sqrtf((float)HD),
                                             win,c0,pacc,pm,pl,rs);
+                                    }
                                 }
 
                                 k_window_merge
@@ -5291,6 +6411,19 @@ if (tiled_prefill &&
     /// final normed hidden; `heads` rows from the end get logits (rows [T - heads, T): logits row r - (T - heads)) and
     /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
+
+        if (paged_kv &&
+            (graph_mode || verify || rows_mode ||
+             p0 < 0 || T < 1 ||
+             p0 > ctx || T > ctx-p0 ||
+             p0+T > (int64_t)paged->reserved*256)) {
+
+            std::fprintf(stderr,
+                "PAGED_KV: forward without "
+                "valid reserved pages\n");
+            std::exit(2);
+        }
+
         if (reclaim_active && T > 1)
             restore_prefill_staging();
 
@@ -5983,6 +7116,50 @@ if (tiled_prefill &&
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
+
+        if (paged_kv) {
+
+            if (use_graph || rows_mode ||
+                pos < 0 || pos > ctx ||
+                n < 0 || n > ctx-pos) {
+
+                std::fprintf(stderr,
+                    "PAGED_KV: unsupported execution "
+                    "or context bounds exceeded\n");
+                std::exit(2);
+            }
+
+            const int before=paged->reserved;
+
+            if (!paged->ensure(pos+n)) {
+
+                std::fprintf(stderr,
+                    "PAGED_KV: growth refused "
+                    "pos=%lld append=%lld limit=%d\n",
+                    (long long)pos,(long long)n,
+                    paged->limit);
+
+                std::exit(2);
+            }
+
+            if (before!=paged->reserved) {
+
+                size_t fr=0,total=0;
+                CK(cudaMemGetInfo(&fr,&total));
+
+                std::fprintf(stderr,
+                    "PAGED_GROW: end=%lld "
+                    "reserved=%d slabs=%zu "
+                    "payload=%.3f MiB "
+                    "free=%.3f MiB\n",
+                    (long long)(pos+n),
+                    paged->reserved,
+                    paged->slabs.size(),
+                    paged->payload_bytes()/1048576.0,
+                    fr/1048576.0);
+            }
+        }
+
         if (n > 1)
             restore_prefill_staging();
         else if (n == 1)
@@ -6206,6 +7383,12 @@ if (tiled_prefill &&
     /// pictures' offset (for a conversation read in one session that continues in another).
     void copy_session(int src, int dst) {
         if (src == dst) return;
+
+        if (paged_kv) {
+            std::fprintf(stderr,
+                "PAGED_KV: session copy unsupported\n");
+            std::exit(2);
+        }
         sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
         const Sess& a = sess[(size_t) src];
@@ -6383,8 +7566,34 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         per_slot += L->stride;
         max_layer = std::max(max_layer, L->stride * (size_t) ne);
     }
+
+    const size_t paged_reserve =
+        E.paged_kv
+        ? (size_t) E.paged->limit *
+            E.paged->page_bytes()
+            + ((size_t)24 << 20)
+        : 0;
+
+    auto subtract_paged_reserve =
+        [&](size_t& available) {
+            available =
+                available > paged_reserve
+                ? available - paged_reserve
+                : 0;
+        };
+
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
+    subtract_paged_reserve(fr);
+
+    if (E.paged_kv) {
+        std::fprintf(stderr,
+            "PAGED_RESERVE: future_kv=%.3f MiB "
+            "effective_free=%.3f MiB\n",
+            paged_reserve/1048576.0,
+            fr/1048576.0);
+    }
+
     const size_t reserve = (size_t) 768 << 20;
     const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30))
                                         : (fr > reserve ? fr - reserve : 0);
@@ -6411,6 +7620,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         m.packed.clear();
         E.reset_graphs();
         CK(cudaMemGetInfo(&fr, &tot));
+    subtract_paged_reserve(fr);
         std::fprintf(stderr, "strata-q36: the packed Q8_0 decode copies (%.2f GiB) given back so that every routed "
                      "expert fits in VRAM (STRATA_Q36_KEEP_PACKED=1 keeps them and runs the hybrid mode)\n",
                      (double) packed_bytes / (1 << 30));
@@ -6435,6 +7645,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         } else if (total_main + ((size_t) 64 << 20) <= room) {
             E.shrink_att((size_t) 16 << 20);
             CK(cudaMemGetInfo(&fr, &tot));
+    subtract_paged_reserve(fr);
             budget2 = fr > small_reserve ? fr - small_reserve : 0;
             mtp_only = total_main + ((size_t) 64 << 20) <= budget2;
             std::fprintf(stderr, "strata-q36: the experts nearly fit: the attention scores buffer at 64 MB and the VRAM "
@@ -6479,6 +7690,12 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (slot_bytes + staging + ((size_t) 256 << 20) > fr) slot_bytes = fr > staging + ((size_t) 512 << 20) ? fr - staging - ((size_t) 512 << 20) : 0;
     // --expert-slots: that many per layer (tests: the same split with and without the MTP block)
     int S = slots > 0 ? (int) std::min<int64_t>(ne, slots) : (int) std::min<size_t>((size_t) ne, slot_bytes / per_slot);
+
+    if (S < 0 || S > ne) {
+        err = "invalid expert slot count";
+        return false;
+    }
+
     if (mtp_only) {   // the main layers all, the MTP block what is left
         const size_t left = budget2 > total_main ? budget2 - total_main : 0;
         S = (int) std::min<size_t>((size_t) ne, left / m.mtp.stride);
@@ -7706,6 +8923,18 @@ int strata::qwen35::run(int argc, char** argv) {
             * n_attn *
             (size_t) ctx;
 
+        if (E.paged_kv) {
+            std::fprintf(stderr,
+                "KV: format=%s, logical_context=%d, "
+                "attention_layers=%zu, "
+                "resident_limit=%d tokens, "
+                "payload=%.3f MiB, "
+                "logical_max=%.3f MiB\n",
+                E.kv_name(), ctx, n_attn,
+                std::min(ctx,E.paged->limit*256),
+                E.paged->payload_bytes()/1048576.0,
+                (double) bytes / (1 << 20));
+        } else {
         std::fprintf(stderr,
             "KV: format=%s, context=%d, "
             "attention_layers=%zu, "
@@ -7713,6 +8942,7 @@ int strata::qwen35::run(int argc, char** argv) {
             E.kv_name(),
             ctx, n_attn,
             (double) bytes / (1 << 20));
+        }
     }
     if (std::getenv("STRATA_Q36_LOW_VRAM") != nullptr && !E.split_prefill_att) {
         int score_m = 2;
