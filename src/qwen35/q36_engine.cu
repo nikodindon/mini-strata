@@ -4036,6 +4036,27 @@ struct Engine {
     const uint8_t** kv_mix_kt = nullptr;
     const uint8_t** kv_mix_vt = nullptr;
 
+    const bool kv_async = [] {
+        const char* v =
+            std::getenv("STRATA_Q36_KV_ASYNC");
+        return v && std::atoi(v)==1;
+    }();
+
+    cudaStream_t kv_copy_stream = nullptr;
+
+    cudaEvent_t kv_ready[2] = {};
+    cudaEvent_t kv_done[2] = {};
+
+    uint8_t* kv_stage_k2 = nullptr;
+    uint8_t* kv_stage_v2 = nullptr;
+
+    const uint8_t** kv_stage_kt2 = nullptr;
+    const uint8_t** kv_stage_vt2 = nullptr;
+
+    const uint8_t** kv_mix_kt2 = nullptr;
+    const uint8_t** kv_mix_vt2 = nullptr;
+
+
 
     std::unique_ptr<PagedSlabs> paged;
     std::vector<int> paged_layer;
@@ -4728,6 +4749,74 @@ struct Engine {
                     kv_stage_vt,hv.data(),
                     hv.size()*sizeof(uint8_t*),
                     cudaMemcpyHostToDevice));
+
+
+                if (kv_async) {
+
+                    kv_stage_k2=dalloc_t<uint8_t>(
+                        (size_t)stage_pages*KV::HALF);
+
+                    kv_stage_v2=dalloc_t<uint8_t>(
+                        (size_t)stage_pages*KV::HALF);
+
+                    kv_stage_kt2=dalloc_t<const uint8_t*>(
+                        n_chunk);
+
+                    kv_stage_vt2=dalloc_t<const uint8_t*>(
+                        n_chunk);
+
+                    kv_mix_kt2=dalloc_t<const uint8_t*>(
+                        n_chunk);
+
+                    kv_mix_vt2=dalloc_t<const uint8_t*>(
+                        n_chunk);
+
+                    for(int p=0;p<n_chunk;++p) {
+
+                        hk[p]=kv_stage_k2+
+                            (size_t)(p%stage_pages)*KV::HALF;
+
+                        hv[p]=kv_stage_v2+
+                            (size_t)(p%stage_pages)*KV::HALF;
+                    }
+
+                    CK(cudaDeviceSynchronize());
+
+                    CK(cudaMemcpy(
+                        kv_stage_kt2,hk.data(),
+                        hk.size()*sizeof(uint8_t*),
+                        cudaMemcpyHostToDevice));
+
+                    CK(cudaMemcpy(
+                        kv_stage_vt2,hv.data(),
+                        hv.size()*sizeof(uint8_t*),
+                        cudaMemcpyHostToDevice));
+
+                    CK(cudaStreamCreateWithFlags(
+                        &kv_copy_stream,
+                        cudaStreamNonBlocking));
+
+                    for(int b=0;b<2;++b) {
+
+                        CK(cudaEventCreateWithFlags(
+                            &kv_ready[b],
+                            cudaEventDisableTiming));
+
+                        CK(cudaEventCreateWithFlags(
+                            &kv_done[b],
+                            cudaEventDisableTiming));
+
+                        // Initially both buffers are free.
+                        CK(cudaEventRecord(
+                            kv_done[b],st));
+                    }
+
+                    std::fprintf(stderr,
+                        "HYBRID_ASYNC: double buffering "
+                        "enabled, staging_total=%.3f MiB\n",
+                        4.0*stage_pages*KV::HALF/
+                            1048576.0);
+                }
 
                 std::fprintf(stderr,
                     "HYBRID_KV: logical=%d "
@@ -5704,8 +5793,54 @@ struct Engine {
                                 const int gpu_count=
                                     count-host_count;
 
+
+                                const int b =
+                                    kv_async
+                                        ? (c0/stream_win)%2
+                                        : 0;
+
+                                const bool overlap =
+                                    kv_async && host_count>0;
+
+                                cudaStream_t transfer_st =
+                                    overlap
+                                        ? kv_copy_stream
+                                        : st;
+
+                                uint8_t* stage_k =
+                                    b ? kv_stage_k2
+                                      : kv_stage_k;
+
+                                uint8_t* stage_v =
+                                    b ? kv_stage_v2
+                                      : kv_stage_v;
+
+                                const uint8_t** stage_kt =
+                                    b ? kv_stage_kt2
+                                      : kv_stage_kt;
+
+                                const uint8_t** stage_vt =
+                                    b ? kv_stage_vt2
+                                      : kv_stage_vt;
+
+                                const uint8_t** mix_kt =
+                                    b ? kv_mix_kt2
+                                      : kv_mix_kt;
+
+                                const uint8_t** mix_vt =
+                                    b ? kv_mix_vt2
+                                      : kv_mix_vt;
+
+                                if(overlap) {
+
+                                    CK(cudaStreamWaitEvent(
+                                        transfer_st,
+                                        kv_done[b],0));
+                                }
+
                                 const uint8_t* const* kt;
                                 const uint8_t* const* vt;
+
 
                                 // Transfer only the host prefix.
                                 // Split DMA at slab and staging
@@ -5729,24 +5864,24 @@ struct Engine {
                                             page,al);
 
                                     CK(cudaMemcpy2DAsync(
-                                        kv_stage_k+
+                                        stage_k+
                                             (size_t)slot*KV::HALF,
                                         KV::HALF,
                                         src,
                                         KV::LAYER,
                                         KV::HALF,n,
                                         cudaMemcpyHostToDevice,
-                                        st));
+                                        transfer_st));
 
                                     CK(cudaMemcpy2DAsync(
-                                        kv_stage_v+
+                                        stage_v+
                                             (size_t)slot*KV::HALF,
                                         KV::HALF,
                                         src+KV::HALF,
                                         KV::LAYER,
                                         KV::HALF,n,
                                         cudaMemcpyHostToDevice,
-                                        st));
+                                        transfer_st));
 
                                     j+=n;
                                 }
@@ -5762,8 +5897,8 @@ struct Engine {
 
                                     // Entire window staged.
 
-                                    kt=kv_stage_kt;
-                                    vt=kv_stage_vt;
+                                    kt=stage_kt;
+                                    vt=stage_vt;
 
                                 } else {
 
@@ -5781,35 +5916,35 @@ struct Engine {
                                         sizeof(uint8_t*);
 
                                     CK(cudaMemcpyAsync(
-                                        kv_mix_kt+c0,
-                                        kv_stage_kt+c0,
+                                        mix_kt+c0,
+                                        stage_kt+c0,
                                         hb,
                                         cudaMemcpyDeviceToDevice,
-                                        st));
+                                        transfer_st));
 
                                     CK(cudaMemcpyAsync(
-                                        kv_mix_vt+c0,
-                                        kv_stage_vt+c0,
+                                        mix_vt+c0,
+                                        stage_vt+c0,
                                         hb,
                                         cudaMemcpyDeviceToDevice,
-                                        st));
+                                        transfer_st));
 
                                     CK(cudaMemcpyAsync(
-                                        kv_mix_kt+g0,
+                                        mix_kt+g0,
                                         tiered_kv->ktable(al)+g0,
                                         gb,
                                         cudaMemcpyDeviceToDevice,
-                                        st));
+                                        transfer_st));
 
                                     CK(cudaMemcpyAsync(
-                                        kv_mix_vt+g0,
+                                        mix_vt+g0,
                                         tiered_kv->vtable(al)+g0,
                                         gb,
                                         cudaMemcpyDeviceToDevice,
-                                        st));
+                                        transfer_st));
 
-                                    kt=kv_mix_kt;
-                                    vt=kv_mix_vt;
+                                    kt=mix_kt;
+                                    vt=mix_vt;
 
                                     static bool mixed_logged=false;
 
@@ -5824,6 +5959,17 @@ struct Engine {
 
                                         mixed_logged=true;
                                     }
+                                }
+
+
+                                if(overlap) {
+
+                                    CK(cudaEventRecord(
+                                        kv_ready[b],
+                                        transfer_st));
+
+                                    CK(cudaStreamWaitEvent(
+                                        st,kv_ready[b],0));
                                 }
 
                                 if(tiled) {
@@ -5857,6 +6003,13 @@ struct Engine {
                                         c0,stream_win,count,
                                         window_acc,
                                         window_m,window_l);
+
+
+                                if(overlap) {
+
+                                    CK(cudaEventRecord(
+                                        kv_done[b],st));
+                                }
 
                                 c0+=count;
                             }
@@ -9206,6 +9359,45 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
+        else if (a == "--tokens-file") {
+
+            const std::string path = next();
+
+            FILE* f = std::fopen(path.c_str(), "rb");
+
+            if (!f) {
+                std::fprintf(stderr,
+                    "strata-q36: cannot open tokens file: %s\n",
+                    path.c_str());
+                return 2;
+            }
+
+            tokens.clear();
+
+            char buf[16384];
+            size_t n;
+
+            while ((n = std::fread(
+                buf, 1, sizeof(buf), f)) > 0) {
+
+                tokens.append(buf, n);
+            }
+
+            const bool failed = std::ferror(f);
+            std::fclose(f);
+
+            if (failed || tokens.empty()) {
+                std::fprintf(stderr,
+                    "strata-q36: invalid tokens file\n");
+                return 2;
+            }
+
+            for (char& c : tokens) {
+                if (c == '\n' || c == '\r' || c == '\t')
+                    c = ' ';
+            }
+        }
+
         else if (a == "--n") n_gen = std::atoi(next().c_str());
         else if (a == "--force") force = next();
         else if (a == "--emb") emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
