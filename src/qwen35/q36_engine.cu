@@ -8287,33 +8287,125 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         const size_t left = budget2 > total_main ? budget2 - total_main : 0;
         S = (int) std::min<size_t>((size_t) ne, left / m.mtp.stride);
     }
-    {   // what the hybrid mode allocates next (the staging pair, the CPU part's outputs, the slots) against the VRAM the
-        // sessions and the context left: said with the numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
-        const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
-        size_t need = staging + Tn * Kn * Nn * 4 + Tn * Kn * 4;
 
-        if (S > 0 && !mtp_only
-            && std::getenv("STRATA_Q36_UEA")
-            && std::getenv("STRATA_Q36_UEA_ARENA")) {
-            for (Layer* L : all) {
-                const size_t bytes =
-                    L->stride * (size_t) S + kMmqTail;
-                need += ((bytes + 255) & ~(size_t) 255) - bytes;
-                need += (size_t) S * sizeof(unsigned long long);
+    auto check_expert_budget = [&](
+            size_t fr,
+            const char* phase,
+            size_t reserved_stage) -> bool {
+
+        const size_t Tn = (size_t) E.tmax;
+        const size_t Nn = (size_t) g.n_embd;
+        const size_t Kn = (size_t) m.top_k;
+
+        auto estimate_need = [&](int count) {
+            size_t need =
+                (staging - reserved_stage)
+                + Tn * Kn * Nn * 4
+                + Tn * Kn * 4;
+
+            if (count > 0 && !mtp_only
+                && std::getenv("STRATA_Q36_UEA")
+                && std::getenv("STRATA_Q36_UEA_ARENA")) {
+
+                for (Layer* L : all) {
+                    const size_t bytes =
+                        L->stride * (size_t) count
+                        + kMmqTail;
+
+                    need +=
+                        ((bytes + 255) & ~(size_t) 255)
+                        - bytes;
+
+                    need += (size_t) count
+                        * sizeof(unsigned long long);
+                }
             }
+
+            for (Layer* L : all) {
+                if (mtp_only && L != &m.mtp)
+                    need += L->stride * (size_t) ne
+                        + kMmqTail;
+                else if (count > 0)
+                    need += (size_t) count * L->stride
+                        + kMmqTail;
+            }
+
+            return need;
+        };
+
+        const char* auto_env =
+            std::getenv("STRATA_Q36_AUTO_EXPERT_SLOTS");
+
+        const bool auto_slots =
+            auto_env && std::atoi(auto_env) == 1
+            && E.hybrid_kv
+            && !mtp_only
+            && !m.has_mtp
+            && slots > 0;
+
+        size_t margin = 0;
+
+        if (auto_slots) {
+            long margin_mib = 96;
+
+            if (const char* v = std::getenv(
+                    "STRATA_Q36_EXPERT_MARGIN_MIB")) {
+
+                char* end = nullptr;
+                margin_mib = std::strtol(v, &end, 10);
+
+                if (end == v || *end != '\0'
+                    || margin_mib < 0
+                    || margin_mib > 1024) {
+
+                    err = "invalid expert VRAM margin";
+                    return false;
+                }
+            }
+
+            margin = (size_t) margin_mib << 20;
         }
-        for (Layer* L : all) {
-            if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kMmqTail;
-            else need += (S > 0 ? (size_t) S * L->stride + kMmqTail : 0);
+
+        const size_t available =
+            fr > margin ? fr - margin : 0;
+
+        const int requested = S;
+
+        if (auto_slots) {
+            while (S > 1 && estimate_need(S) > available)
+                --S;
         }
-        if (need > fr) {
-            err = "not enough VRAM left for the hybrid experts' buffers and slots (" + std::to_string((need >> 20)) +
-                  " MiB needed, " + std::to_string(fr >> 20) + " MiB free after the weights, the context and the sessions): use "
-                  "fewer slots (\"parallel\" / --batch), a shorter --max-context" +
-                  (slots > 0 ? ", or fewer --expert-slots" : "");
+
+        const size_t need = estimate_need(S);
+
+        if (need > available) {
+            err = "not enough VRAM for hybrid experts "
+                  "and staging: need " +
+                  std::to_string(need >> 20) +
+                  " MiB, available " +
+                  std::to_string(available >> 20) +
+                  " MiB after safety margin";
             return false;
         }
-    }
+
+        if (auto_slots) {
+            std::fprintf(stderr,
+                "AUTO_EXPERT_SLOTS: phase=%s requested=%d "
+                "selected=%d estimate=%.3f MiB "
+                "free=%.3f MiB margin=%.3f MiB "
+                "headroom=%.3f MiB\n",
+                phase, requested, S,
+                need / 1048576.0,
+                fr / 1048576.0,
+                margin / 1048576.0,
+                (fr - need) / 1048576.0);
+        }
+        return true;
+    };
+
+    if (!check_expert_budget(fr, "initial", 0))
+        return false;
+
     // host memory: every expert, pinned where the driver allows it (the prompt's stream and the slot copies)
     size_t host = 0;
     for (Layer* L : all)
@@ -8328,6 +8420,81 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
     }
+
+    const char* auto_stage_env =
+        std::getenv("STRATA_Q36_AUTO_EXPERT_SLOTS");
+
+    const bool early_stage =
+        auto_stage_env
+        && std::atoi(auto_stage_env) == 1
+        && E.hybrid_kv
+        && !mtp_only
+        && !m.has_mtp
+        && slots > 0;
+
+    if (early_stage) {
+
+        size_t live_free = 0, live_total = 0;
+
+        CK(cudaMemGetInfo(&live_free, &live_total));
+
+        std::fprintf(stderr,
+            "AUTO_MEMORY: after_host_pin=%.3f MiB "
+            "pinned=%d\n",
+            live_free / 1048576.0, (int) pinned);
+
+        auto cleanup = [&]() {
+            for (int b = 0; b < E.stage_buffers; ++b) {
+                if (E.stage[b]) {
+                    cudaFree(E.stage[b]);
+                    E.stage[b] = nullptr;
+                }
+            }
+
+            if (pinned)
+                cudaFreeHost(arena);
+            else
+                std::free(arena);
+        };
+
+        if (!check_expert_budget(
+                live_free, "after_host_pin", 0)) {
+            cleanup();
+            return false;
+        }
+
+        if (staging) {
+            for (int b = 0; b < E.stage_buffers; ++b) {
+
+                cudaError_t e = cudaMalloc(
+                    &E.stage[b],
+                    max_layer + kMmqTail);
+
+                if (e != cudaSuccess) {
+                    err = "early staging allocation failed: ";
+                    err += cudaGetErrorString(e);
+
+                    cleanup();
+                    return false;
+                }
+            }
+        }
+
+        CK(cudaMemGetInfo(&live_free, &live_total));
+
+        std::fprintf(stderr,
+            "AUTO_MEMORY: after_staging=%.3f MiB "
+            "staging_reserved=%.3f MiB\n",
+            live_free / 1048576.0,
+            staging / 1048576.0);
+
+        if (!check_expert_budget(
+                live_free, "after_staging", staging)) {
+            cleanup();
+            return false;
+        }
+    }
+
     const bool unified_arena =
         S > 0 && !mtp_only
         && std::getenv("STRATA_Q36_UEA")
@@ -8593,7 +8760,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (staging) {
         CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
         for (int b = 0; b < E.stage_buffers; ++b) {
-            CK(cudaMalloc(&E.stage[b], max_layer + kMmqTail));
+            if (!E.stage[b])
+                CK(cudaMalloc(&E.stage[b], max_layer + kMmqTail));
             CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
             CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
