@@ -23,7 +23,7 @@ set -o pipefail
 ./mini-strata smoke 2>&1 | tee benchmarks/v6/api-smoke.log
 ```
 
-Le smoke vérifie l'identifiant du modèle, la réponse non streamée, la continuation, une nouvelle conversation streamée, le format des appels d'outils et le traitement d'un résultat d'outil synthétique. Aucun outil réel n'est exécuté. PASS exige tous les tests; un échec sémantique peut aussi provenir du modèle et doit être investigué. Les temps sont des mesures client, pas un débit de kernel. Vérifier également l'arrêt et le redémarrage, la libération de VRAM et les logs d'allocation. Répéter avec un prompt dépassant 32 768 tokens avant de qualifier le chemin hybride en mode serveur (le smoke court ne l'exerce pas).
+Le smoke vérifie l'identifiant du modèle, la réponse non streamée, la continuation, une nouvelle conversation streamée, le format des appels d'outils et le traitement d'un résultat d'outil synthétique. Les sondes courtes désactivent explicitement le thinking pour éviter de tronquer la réponse visible ; les sondes d'outils conservent le thinking avec un budget de 1 024 tokens. Les réponses non streamées affichent également la raison de fin et les tailles du texte visible et du raisonnement. Aucun outil réel n'est exécuté. PASS exige tous les tests; un échec sémantique peut aussi provenir du modèle et doit être investigué. Les temps sont des mesures client, pas un débit de kernel. Vérifier également l'arrêt et le redémarrage, la libération de VRAM et les logs d'allocation. Répéter avec un prompt dépassant 32 768 tokens avant de qualifier le chemin hybride en mode serveur (le smoke court ne l'exerce pas).
 
 ## 2. OpenCode
 
