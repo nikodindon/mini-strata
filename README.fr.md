@@ -1,176 +1,120 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="apps/host/public/brand/strata-lockup-dark.svg">
-    <img src="apps/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Mini-Strata
 
-<h3 align="center">Une IA puissante sur votre propre ordinateur.</h3>
-<p align="center">Discutez, programmez et travaillez avec des images, en local.</p>
+**Un modèle 35B local sur une GTX 1650 Super de 4 Gio.**
 
-<p align="center">
-  <a href="#modèles">Modèles</a> · <a href="#installation"><b>Installation</b></a> ·
-  <a href="#matériel">Matériel</a> · <a href="#outils">Outils</a> ·
-  <a href="#aide">Aide</a> · <a href="#soutenir-strata">Soutenir</a>
-</p>
+V6.0 candidate · Linux · SM75 / DP4A · cache Turbo3 hybride RAM/VRAM
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Télécharger Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="Licence MIT"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Soutenir Strata sur GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Soutenir Strata sur Buy Me a Coffee"></a>
-</p>
+[English](README.md) · [Validation technique V5](docs/MINI_STRATA_V5_HYBRID_VALIDATION.md) · [Guide OpenCode / llama-server](docs/MINI_STRATA_OPENCODE.md)
 
-<p align="center"><sub><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <b>Français</b> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.pl.md">Polski</a></sub></p>
+Mini-Strata est un fork expérimental de [Strata](https://github.com/Niko1221/Strata) dédié aux GPU modestes. Notre premier profil regroupe le moteur Q36 optimisé, les meilleurs réglages des essais V5, un serveur HTTP compatible OpenAI et le moniteur terminal de Strata.
 
-**Gratuit, open source, et à vous de l'exécuter.** Utilisez Strata sur votre bureau ou avec vos outils de programmation préférés. Aucun compte nécessaire.
+**Statut :** le moteur natif et le cache hybride sont validés sur la GTX 1650 Super, jusqu'à 262 144 tokens de contexte configuré. L'installation V6, le mode serveur et OpenCode restent à qualifier sur la machine de référence avant une version stable.
 
-## Modèles
+## Premier modèle
 
-Nous recommandons **d'abord ISTA-DASLab**, puis **Unsloth** et d'autres fournisseurs, lorsqu'un modèle compatible tient en mémoire.
+| Élément | Configuration |
+|---|---|
+| GPU | GTX 1650 Super, 4 Gio, SM75 |
+| CPU / RAM | Ryzen 5 1600 AF / 32 Gio |
+| Modèle | `Ornith-1.5-35B-IQ3_XXS.gguf` |
+| Contexte | 65 536 par défaut, jusqu'à 262 144 en mode natif validé |
+| Cache KV | Turbo3 paginé, RAM/VRAM, double buffering asynchrone |
+| Experts | Jusqu'à 17 slots permanents/couche + 9 récupérés en génération |
+| Allocation | Adaptative au démarrage, marge VRAM 96 Mio |
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+Le GGUF n'est pas distribué dans ce dépôt. Il faut disposer du fichier exact et respecter sa licence. Pas de téléchargement de poids ni de conversion automatique.
 
-| Fournisseur | Choix |
-| --- | --- |
-| **ISTA-DASLab · recommandé** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder : IQ1\_M](docs/MODELS.md#coder) pour programmer. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Utilise moins de mémoire, mais plus lent. |
-| **Autres options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+### Résultats mesurés (moteur natif V5)
 
-[Comparer les tailles, la mémoire nécessaire et la compatibilité](docs/MODELS.md).
+| Prompt | Prefill | Decode | Rappel |
+|---:|---:|---:|---:|
+| 8 141 tokens | 119,4 t/s | 25,1 t/s | 3/3 |
+| 65 476 tokens | 69,4 t/s | 14,4 t/s | 3/3 |
+| 130 948 tokens | 46,3 t/s | 8,3 t/s | 3/3 |
+| 262 016 tokens | 28,0 t/s | 7,3 t/s | 3/3 |
 
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. Ce sont les paquets actuellement documentés pour ce modèle.
-
-[Guide du modèle et compatibilité](docs/QWEN36.md).
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Vous ne savez pas ce qui tient ? [Choisir un modèle pour votre ordinateur](docs/MODELS.md#pick-by-memory).
+12/12 codes retrouvés exactement sur ces tests. À 262K, cache KV de 140 Mio en VRAM et jusqu'à 980 Mio en RAM, hors poids et buffers. Test adaptatif 64K : 67,1 t/s et 14,2 t/s avec 14+9 slots. Le test multi-hop 64K a réussi et les logits des 32 premières étapes étaient identiques entre les configurations KV comparées. Ces résultats ne garantissent pas la qualité générale ni les performances du serveur HTTP.
 
 ## Installation
 
-<a id="option-a-the-strata-app"></a>
+Linux x86-64, Python 3.10+, CMake 3.24+, Ninja, compilateur C++, pilote NVIDIA et toolkit CUDA supportant SM75. 32 Gio de RAM sur notre machine de référence. Fermer les autres programmes qui occupent la VRAM.
 
-### Application de bureau
+Sur Debian/Ubuntu/Mint, si nécessaire (pilote / CUDA à installer séparément) :
 
-**[Télécharger Strata pour Windows, Linux ou Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Installez l'application, choisissez un modèle et commencez à discuter. Il y a un seul installateur par système. Au premier lancement, l'application télécharge le moteur de votre carte graphique. [Aide pour l'installateur](docs/INSTALL.md#the-app).
-
-<sub>Fichiers: `Strata-0.2.15-windows-x64-setup.exe` · `Strata-0.2.15-linux-x86_64.AppImage` · `Strata-0.2.15-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Application de bureau Strata avec une discussion et un aperçu du code en direct côte à côte">
-  <br><sub>Discussion, fichiers et aperçu en direct dans une seule fenêtre.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Application Terminal
-
-Vous préférez le terminal ? Installez Strata, puis lancez **`strata launch`**.
-
-<details open>
-<summary><b>Commandes d'installation</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```bash
+sudo apt install git build-essential cmake ninja-build python3 python3-venv
+nvcc --version
+nvidia-smi
+git clone -b experimental/hybrid-kv https://github.com/nikodindon/mini-strata.git
+cd mini-strata
+./mini-strata doctor
+./mini-strata install -j 6
 ```
 
-**Windows PowerShell**
+Si le dépôt est déjà cloné, avec un arbre de travail propre : `git switch experimental/hybrid-kv` puis `git pull --ff-only`.
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+Le script construit uniquement `strata-q36` avec SM75, DP4A, MMQ et les experts CPU natifs, dans `build-sm75-dp4a`. Les dépendances Python et le moniteur sont installés dans `.mini-strata/venv` (aucun pip système, aucun binaire Strata amont téléchargé).
+
+## Lancement
+
+```bash
+export MINI_STRATA_MODEL=/chemin/vers/Ornith-1.5-35B-IQ3_XXS.gguf
+./mini-strata launch
 ```
 
-Sous Windows, ouvrez ensuite un nouveau terminal. Puis :
+Le modèle se charge, l'API s'ouvre sur le port 8080 puis le moniteur plein écran apparaît. Le chargement initial peut prendre plusieurs minutes; les chemins des logs sont affichés. Quitter ce moniteur arrête le serveur lancé par cette commande.
 
-```sh
-strata launch
+![Aperçu du moniteur Strata amont — pas une capture Mini-Strata](docs/media/terminal-monitor.png)
+
+Le moniteur existant affiche les métriques réellement disponibles : GPU, VRAM, CPU, RAM, débit, requêtes, logs et connexion. Certains compteurs spécifiques au KV hybride et aux experts Q36 peuvent être absents tant que leur télémétrie n'est pas intégrée.
+
+Pour conserver le serveur indépendamment du moniteur :
+
+```bash
+# Terminal 1
+./mini-strata serve
+# Terminal 2, lorsque le modèle est prêt
+./mini-strata monitor
 ```
 
-Suivez les invites pour télécharger et démarrer un modèle. [Guide du Terminal](docs/TERMINAL_LAUNCH.md).
+Page web locale : http://127.0.0.1:8080/ ; API : http://127.0.0.1:8080/v1.
 
-</details>
+```bash
+./mini-strata serve --context 262144
+./mini-strata serve --expert-slots 13 --margin 128
+./mini-strata bench --context 65536 --pp 512 --tg 128
+```
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Application Terminal de Strata affichant l'activité du modèle, la vitesse, la mémoire et les requêtes récentes">
-  <br><sub>Suivez votre modèle et votre matériel pendant qu'il tourne.</sub>
-</p>
+La configuration privilégie une session, chunk 512, 8 lignes hybrides, 128 pages résidentes au maximum, sans MTP ni graph CUDA. `--fixed-slots` désactive l'ajustement automatique, uniquement pour une reproduction contrôlée. Si la VRAM est insuffisante, augmenter la marge ou réduire les slots. Le mode réseau (`--host 0.0.0.0`) exige `STRATA_API_KEY`; ne pas exposer directement le serveur à Internet.
 
-<a id="build-from-source"></a>
+## OpenCode et comparaison
 
-[Compiler depuis les sources](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Guide d'installation complet](docs/INSTALL.md)
+```bash
+curl -fsS http://127.0.0.1:8080/v1/models
+./mini-strata smoke
+export MINI_STRATA_API_KEY=local
+./mini-strata opencode --context 65536
+```
 
-<a id="what-you-need"></a>
+Fusionner la configuration affichée dans OpenCode, ou l'enregistrer dans le projet de test. Utiliser `--legacy` si la version installée attend le schéma historique `provider` / `npm`. La commande n'écrase aucun fichier. Si une clé API est configurée côté serveur, employer la même côté client.
 
-## Matériel
+```bash
+opencode -m mini-strata/ornith-1.5-35b-iq3_xxs
+```
 
-| Matériel pris en charge | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** | [Installation NVIDIA](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [Installation AMD](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · expérimental** | [Installation RX 6000](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Installation Intel](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 ou plus récent** | [Installation sur Mac](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Installation Strix Halo](docs/STRIX_HALO.md) |
+Le [guide de qualification](docs/MINI_STRATA_OPENCODE.md) détaille les tests API et le futur A/B avec llama-server, à modèle et contexte identiques.
 
-<a id="using-it"></a>
+## Roadmap
 
-## Outils
+- [x] Moteur Q36 SM75, cache d'experts hybride, Turbo3 RAM/VRAM progressif.
+- [x] Contexte natif 262K, rappel, parité, allocation automatique.
+- [x] Lanceur V6, installation simple, moniteur terminal et préparation OpenCode.
+- [ ] Qualification d'une installation neuve, HTTP, streaming, outils, reprise et moniteur sur la 1650 Super.
+- [ ] Comparaison OpenCode / llama-server sur un projet identique.
+- [ ] Publication stable V6.0 après ces validations.
+- [ ] Étudier Qwen4 35B sur GTX 1650 Super (architecture et quantification à valider séparément).
+- [ ] Revenir sur GTX 1050 / SM61 ensuite.
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, et d'autres via les API compatibles OpenAI et Anthropic.
+## Crédits
 
-Lancez **`strata connect`** pour voir la configuration de votre outil. [Guide de connexion](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Aide
-
-[Tous les guides](docs) · [Dépannage](docs/TROUBLESHOOTING.md) · [Signaler un bogue](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [Comment ça marche](docs/HOW_IT_WORKS.md) · [Contribuer](CONTRIBUTING.md)
-
-## Soutenir Strata
-
-**Aidez à garder l'IA locale ouverte à tous.** Un parrainage sur GitHub ou un café aide à financer le développement et les tests sur davantage de matériel.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors : soutenir Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee : soutenir Strata" height="48"></a>
-
-### Fidèles soutiens
-
-Merci à toutes les personnes qui soutiennent Strata.
-
-<!-- supporters:start (one line per public supporter, newest last; copy a line and change the GitHub name in all four places) -->
-<a href="https://github.com/ryan4yin"><img src="https://github.com/ryan4yin.png?size=96" width="48" height="48" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://github.com/themactep.png?size=96" width="48" height="48" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://github.com/macintog.png?size=96" width="48" height="48" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://github.com/bisonbet.png?size=96" width="48" height="48" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://github.com/vizv.png?size=96" width="48" height="48" alt="vizv" title="vizv"></a>
-<a href="https://github.com/kod88vn"><img src="https://github.com/kod88vn.png?size=96" width="48" height="48" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/seoulworker"><img src="https://github.com/seoulworker.png?size=96" width="48" height="48" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jackyini"><img src="https://github.com/jackyini.png?size=96" width="48" height="48" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/router0mail"><img src="https://github.com/router0mail.png?size=96" width="48" height="48" alt="router0mail" title="router0mail"></a>
-<!-- supporters:end -->
-
-[Licence MIT](LICENSE) · [Crédits et licences des modèles](docs/HOW_IT_WORKS.md#credits) · [Confidentialité](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>Pour les outils d'IA et les lecteurs automatiques : <a href="AGENTS.md">référence technique</a> · <a href="docs/AI_SETUP.md">instructions d'installation</a>.</sub>
-
-**Parrainages, partenariats matériel ou collaborations :** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
+Fork de [Strata](https://github.com/Niko1221/Strata), dont le moteur, le serveur, le moniteur et les dépendances conservent leurs licences. Voir [LICENSE](LICENSE), [README amont](README.upstream.fr.md) et [crédits amont](docs/HOW_IT_WORKS.md#credits). Les poids de modèles ont leur propre licence.

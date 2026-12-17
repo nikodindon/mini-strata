@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Mini-Strata SM75: local build, single-session server and terminal monitor."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / ".mini-strata"
+VENV = STATE / "venv"
+PYTHON = VENV / "bin/python"
+BUILD = ROOT / "build-sm75-dp4a"
+ENGINE = BUILD / "strata-q36"
+MODEL_ID = "ornith-1.5-35b-iq3_xxs"
+DEFAULT_CONTEXT = 65536
+
+
+def run(cmd, **kwargs):
+    return subprocess.run([str(x) for x in cmd], cwd=ROOT, check=True, **kwargs)
+
+
+def require_runtime():
+    if not PYTHON.is_file() or not os.access(ENGINE, os.X_OK):
+        raise SystemExit("Install first: ./mini-strata install")
+
+
+def profile_env():
+    # Ignore stale experimental Q36 settings from earlier manual benchmarks.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("STRATA_Q36_") and k not in ("STRATA_EXPERT_I8", "STRATA_Q8_PACKED")}
+    raw = subprocess.check_output(
+        ["bash", "-c", 'source "$1" >&2; env -0', "mini-strata",
+         str(ROOT / "configs/hybrid-sm75-auto.sh")], env=env)
+    return dict(item.split("=", 1) for item in os.fsdecode(raw).split("\0") if item)
+
+
+def context_value(s):
+    n = int(s)
+    if n < 8192 or n > 262144 or n % 256:
+        raise argparse.ArgumentTypeError("context must be 8192..262144, a multiple of 256")
+    return n
+
+
+def positive(s):
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return n
+
+
+def slot_value(s):
+    n = positive(s)
+    if n > 256:
+        raise argparse.ArgumentTypeError("expert slots must be <= 256")
+    return n
+
+
+def port_value(s):
+    n = positive(s)
+    if n > 65535:
+        raise argparse.ArgumentTypeError("port must be <= 65535")
+    return n
+
+
+def model_path(value):
+    if not value:
+        raise SystemExit("Provide --model /path/to/Ornith-1.5-35B-IQ3_XXS.gguf or MINI_STRATA_MODEL")
+    path = Path(value).expanduser().resolve()
+    if not path.is_file():
+        raise SystemExit(f"Model not found: {path}")
+    with path.open("rb") as f:
+        if f.read(4) != b"GGUF":
+            raise SystemExit(f"Not a GGUF file: {path}")
+    return path
+
+
+def engine_args(a, model):
+    return ["--model", str(model), "--max-context", str(a.context), "--chunk", "512",
+            "--hybrid-rows", "8", "--expert-slots", str(a.expert_slots),
+            "--pool-workers", str(a.workers), "--mtp", "0", "--no-graph"]
+
+
+def runtime_env(a):
+    env = profile_env()
+    env["STRATA_Q36_KV_MAX_RESIDENT_PAGES"] = str(min(128, a.context // 256))
+    env["STRATA_Q36_EXPERT_MARGIN_MIB"] = str(a.margin)
+    if a.fixed_slots:
+        # The engine uses presence checks for several env flags.
+        env.pop("STRATA_Q36_AUTO_EXPERT_SLOTS", None)
+    return env
+
+
+def install(a):
+    if sys.version_info < (3, 10):
+        raise SystemExit("Python 3.10+ required")
+    for name in ("cmake", "ninja", "nvcc", "bash"):
+        if not shutil.which(name):
+            raise SystemExit(f"Missing {name}; see README prerequisites")
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    if not PYTHON.is_file():
+        run([sys.executable, "-m", "venv", VENV])
+    run([PYTHON, "-m", "pip", "install", "-r", ROOT / "requirements.txt",
+         "-r", ROOT / "requirements-monitor.txt"])
+    # Force the macro in device compilation, not a nonexistent CMake option.
+    run(["cmake", "-S", ROOT, "-B", BUILD, "-G", "Ninja",
+         "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+         "-DSTRATA_ENABLE_HIP=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+         "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_MMQ=ON",
+         "-DCMAKE_CUDA_ARCHITECTURES=75", "-DCMAKE_CUDA_FLAGS=-DSTRATA_TURING_FORCE_DP4A=1"])
+    run(["cmake", "--build", BUILD, "--target", "strata-q36", "-j", a.jobs])
+    print("Installed. Next: ./mini-strata launch --model /path/to/model.gguf")
+
+
+def config_for(a, model, tokenizer, log):
+    return {"exe": str(ENGINE), "cwd": str(ROOT), "args": engine_args(a, model),
+            "tokenizer": str(tokenizer), "log": str(log),
+            "model_name": MODEL_ID, "arch": "qwen35moe", "backend": "cuda",
+            "parallel": 1, "drafting": "off", "mtp": False,
+            "engine_ready_s": 1800, "engine_silence_s": 900}
+
+
+def monitor_cmd(port, once=False):
+    cmd = [PYTHON, ROOT / "strata.py", "monitor", "--url", f"http://127.0.0.1:{port}"]
+    if os.environ.get("STRATA_API_KEY", "").strip().lower() not in ("", "none"):
+        cmd += ["--credential-env", "STRATA_API_KEY"]
+    return cmd + (["--once", "--json"] if once else [])
+
+
+def stop_server(proc):
+    if proc.poll() is not None:
+        return
+    proc.terminate()  # server's SIGTERM handler cleans up the owned engine
+    try:
+        proc.wait(timeout=45)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def serve(a, monitor=False):
+    require_runtime()
+    if monitor and not sys.stdout.isatty():
+        raise SystemExit("launch needs a terminal; use serve for headless mode")
+    path = model_path(a.model)
+    if a.host != "127.0.0.1" and os.environ.get("STRATA_API_KEY", "").strip().lower() in ("", "none"):
+        raise SystemExit("Non-loopback binding requires STRATA_API_KEY")
+    env = runtime_env(a)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    logs = STATE / "logs"
+    logs.mkdir(mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+    engine_log = logs / f"{stamp}-engine.log"
+    api_log = logs / f"{stamp}-api.log"
+    with tempfile.TemporaryDirectory(prefix="run-", dir=STATE) as tmp:
+        tmp = Path(tmp)
+        # Each run has the tokenizer and the exact chat template of its own GGUF.
+        run([PYTHON, ROOT / "tools/strata_tokenizer.py", "--gguf", path, "--out", tmp])
+        tokenizer = tmp / "tokenizer"
+        if not (tokenizer / "chat_template.jinja").is_file():
+            raise SystemExit("GGUF has no chat template; refusing generic template fallback")
+        config = tmp / "config.json"
+        config.write_text(json.dumps(config_for(a, path, tokenizer, engine_log), indent=2))
+        ready = tmp / "ready.json"
+        cmd = [PYTHON, "-m", "serve.server", "--engine", "strata", "--config", config,
+               "--host", a.host, "--port", a.port, "--ready-file", ready]
+        print(f"Mini-Strata | {MODEL_ID} | {a.context:,} tokens | API http://127.0.0.1:{a.port}/v1", flush=True)
+        print(f"Engine log: {engine_log}", flush=True)
+        if not monitor:
+            run(cmd, env=env)
+            return
+        print(f"API log: {api_log}\nLoading weights; this can take several minutes. Ctrl+C cancels.", flush=True)
+        with api_log.open("w") as log:
+            proc = subprocess.Popen([str(x) for x in cmd], cwd=ROOT, env=env,
+                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 1900
+                next_update = time.monotonic() + 30
+                while not ready.is_file():
+                    if proc.poll() is not None:
+                        raise SystemExit(f"Server exited ({proc.returncode}); see {api_log} and {engine_log}")
+                    if time.monotonic() > deadline:
+                        raise SystemExit(f"Server startup timed out; see {api_log}")
+                    if time.monotonic() >= next_update:
+                        print("Still loading. See engine log for progress.", flush=True)
+                        next_update += 30
+                    time.sleep(2)
+                run(monitor_cmd(a.port))
+            finally:
+                stop_server(proc)
+
+
+def bench(a):
+    require_runtime()
+    if a.pp + a.tg > a.context:
+        raise SystemExit("pp + tg exceeds context")
+    run([ENGINE, *engine_args(a, model_path(a.model)), "--bench-pp", a.pp,
+         "--bench-tg", a.tg], env=runtime_env(a))
+
+
+def opencode_config(context, port, legacy=False):
+    limit = {"context": context, "input": context - 4096 - 8, "output": 4096}
+    model = {"name": "Ornith 1.5 35B IQ3_XXS", "limit": limit}
+    if legacy:
+        model["tool_call"] = True
+        provider = {"npm": "@ai-sdk/openai-compatible", "name": "Mini-Strata",
+                    "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "{env:MINI_STRATA_API_KEY}"},
+                    "models": {MODEL_ID: model}}
+    else:
+        model["capabilities"] = {"tools": True}
+        provider = {"package": "@opencode/ai/providers/openai-compatible", "name": "Mini-Strata",
+                    "env": ["MINI_STRATA_API_KEY"], "settings": {"baseURL": f"http://127.0.0.1:{port}/v1",
+                    "headerTimeout": 1800000, "chunkTimeout": 1800000},
+                    "models": {MODEL_ID: model}}
+    return {"$schema": "https://opencode.ai/config.json",
+            "provider" if legacy else "providers": {"mini-strata": provider},
+            "model": f"mini-strata/{MODEL_ID}"}
+
+
+def doctor():
+    print(f"Python: {sys.version.split()[0]} | engine: {'present' if ENGINE.is_file() else 'missing'}")
+    for name in ("cmake", "ninja", "nvcc", "nvidia-smi"):
+        print(f"{name}: {shutil.which(name) or 'missing'}")
+    if shutil.which("nvidia-smi"):
+        subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,memory.total,memory.free",
+                        "--format=csv"], check=False)
+    if Path("/proc/meminfo").is_file():
+        print("\n".join(Path("/proc/meminfo").read_text().splitlines()[:3]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("install", help="build SM75/DP4A and install isolated Python deps")
+    p.add_argument("--jobs", "-j", type=positive, default=6)
+    sub.add_parser("doctor", help="report tools and available memory")
+    for name in ("serve", "launch", "bench"):
+        p = sub.add_parser(name)
+        p.add_argument("--model", default=os.environ.get("MINI_STRATA_MODEL"))
+        p.add_argument("--context", type=context_value, default=DEFAULT_CONTEXT)
+        p.add_argument("--expert-slots", type=slot_value, default=17)
+        p.add_argument("--workers", type=positive, default=5)
+        p.add_argument("--margin", type=positive, default=96, help="VRAM safety margin in MiB")
+        p.add_argument("--fixed-slots", action="store_true", help="disable adaptive slot reduction")
+        if name == "bench":
+            p.add_argument("--pp", type=positive, default=512)
+            p.add_argument("--tg", type=positive, default=128)
+        else:
+            p.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
+            p.add_argument("--port", type=port_value, default=8080)
+    p = sub.add_parser("monitor", help="open existing Strata terminal dashboard")
+    p.add_argument("--port", type=port_value, default=8080)
+    p.add_argument("--once", action="store_true", help="JSON snapshot")
+    p = sub.add_parser("opencode", help="print config; never edits existing settings")
+    p.add_argument("--port", type=port_value, default=8080)
+    p.add_argument("--context", type=context_value, default=DEFAULT_CONTEXT)
+    p.add_argument("--legacy", action="store_true", help="older OpenCode provider/npm schema")
+    p = sub.add_parser("smoke", help="API qualification including streaming, continuation and tools")
+    p.add_argument("--port", type=port_value, default=8080)
+    a = parser.parse_args()
+    try:
+        if a.command == "install":
+            install(a)
+        elif a.command == "doctor":
+            doctor()
+        elif a.command in ("serve", "launch"):
+            serve(a, monitor=a.command == "launch")
+        elif a.command == "bench":
+            bench(a)
+        elif a.command == "monitor":
+            if not PYTHON.is_file():
+                raise SystemExit("Install first: ./mini-strata install")
+            run(monitor_cmd(a.port, a.once))
+        elif a.command == "opencode":
+            print(json.dumps(opencode_config(a.context, a.port, a.legacy), indent=2))
+        else:
+            run([sys.executable, ROOT / "tools/mini_strata_smoke.py", "--port", a.port])
+    except subprocess.CalledProcessError as e:
+        return e.returncode if e.returncode > 0 else 128 - e.returncode
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

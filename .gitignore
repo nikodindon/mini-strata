@@ -95,3 +95,7 @@ node_modules/
 /build-spark/
 /build-vision-spark/
 /.venv-build/
+
+# Mini-Strata local environment, runtime state and private logs
+/.mini-strata/
+/benchmarks/v6/
