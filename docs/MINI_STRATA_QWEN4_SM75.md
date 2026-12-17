@@ -18,6 +18,22 @@ nvidia-smi
 ```
 The audit uses the repository's existing GGUF reader, reports scalar metadata, tokenizer identifiers and array counts, tensor groups, per-type encoded bytes, and structural issues. It reads no weight payload, so it is not a full integrity check or proof of engine support. The file-level label IQ2_M is not necessarily a single GGML tensor type. An unknown block type is reported rather than silently accepted. Inspect both architecture and layout before choosing the existing engine or making a native port. A synthetic valid IQ2_S fixture, a truncated payload fixture and an unknown-type fixture passed local auditor checks; the real model remains untested.
 
+### Reference PC: real IQ2_M header result (2026-12-17)
+
+The user ran the auditor against `Qwen4-35B-A3B-IQ2_M.gguf` on SM75: 912 tensors, no structural issues, file 25,523,409,184 bytes (23.771 GiB); known tensor payload 25,512,402,432 bytes. Not a weight integrity or inference check.
+
+| Role | Bytes | GiB |
+|---|---:|---:|
+| PLE table (IQ4_NL, 160,003,584 rows × 72 bytes) | 11,520,258,048 | 10.729 |
+| Routed experts (IQ2_S, IQ3_S, IQ4_XS, Q4_0, includes MTP) | 11,412,701,184 | 10.629 |
+| Other tensors | 2,579,443,200 | 2.402 |
+
+Host available RAM was 27.37 GiB and VRAM use at idle 194/4096 MiB; swap already held 1.6 GiB. Raw payload leaves ~3.61 GiB host headroom before allocations, assuming everything stays on host. Offloading can improve this only if host copies aren't also retained. Never disable swap while memory is under pressure or pin the full payload blindly.
+
+Architecture string is `qwen4exp`, but 41 blocks (including one in-file MTP), fused `attn_qkv_gate.weight`, `ssm_beta_alpha.weight`, `hc_*_down_inject.weight`, tokenizer pre-type `qwen4`, and the 128-dimensional PLE row geometry all require review. The existing `q4_lite` geometry describes the 40-layer trunk dimensions (2048 hidden, 16 query heads, 32 GDN value heads, FF 512, HC rank 256). It does not by itself establish the actual tensor layout or MTP handling. Current Flash-Next defaults use a 48-layer trunk; don't suppress the geometry guard. Existing `PleReader` assumes disk I/O, and the engine already has a resident PLE policy (`--ple-io ram`); investigate its actual row size and resident ownership, rather than invent a second disk cache. The existing tokenizer has no qwen4 pre-type in its dispatch; derive the rule from the matching llama.cpp implementation and validate token IDs before enabling it.
+
+The extended auditor now records small model metadata arrays and layer shape signatures; run again to inspect the recurrent/attention sequence and PLE offsets. Also run `tools/qwen4_intake.py` for the upstream compatibility inventory, but its layout/quant tables describe the inherited engine and may report expected blockers.
+
 ## Gate 1 — eager memory ownership
 - Compute a ledger from actual quantized tensor bytes: dense GPU weights, host experts, GPU expert cache, CPU/GPU scratch, stage buffers and context state. Track available RAM as well as VRAM, with explicit reserves. Do not copy a 24 GiB resident file into a second 24 GiB allocation.
 - One canonical host copy of CPU-resident quantized weights, loaded sequentially. Use bounded I/O buffers; release temporary copies. Pin only bounded staging buffers first, not all host weights unless measured feasible. Fail before allocation if budget is insufficient; report precise quantities.
@@ -42,7 +58,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 
 ## Roadmap
 - [x] Separate development branch and metadata inventory tool.
-- [ ] Real IQ2_M architecture/layout audit on reference PC.
+- [x] Real IQ2_M header/byte audit on reference PC (no structural issues).
+- [ ] Exact layer and PLE metadata reconciliation; intake and tokenizer oracle.
 - [ ] Resident memory loader and measured cold-start budget.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
