@@ -1,5 +1,7 @@
 # Mini-Strata
 
+> **Qwen4 development branch:** [Qwen4 35B-A3B / SM75 bring-up roadmap](docs/MINI_STRATA_QWEN4_SM75.md). This branch targets eager RAM/VRAM-resident IQ2_M inference on the GTX 1650 SUPER. Qwen4 is not yet runnable or qualified; the following README describes the inherited Ornith RC profile.
+
 **Local 35B inference on a 4 GB GTX 1650 Super.**
 
 V6.0 release candidate · SM75 / DP4A · Linux · RAM/VRAM hybrid Turbo3 KV
