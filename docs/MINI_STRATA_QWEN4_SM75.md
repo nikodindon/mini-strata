@@ -34,6 +34,17 @@ Architecture string is `qwen4exp`, but 41 blocks (including one in-file MTP), fu
 
 The extended auditor now records small model metadata arrays and layer shape signatures; run again to inspect the recurrent/attention sequence and PLE offsets. Also run `tools/qwen4_intake.py` for the upstream compatibility inventory, but its layout/quant tables describe the inherited engine and may report expected blockers.
 
+### Exact structural contract (2026-12-17)
+
+`tools/qwen4_35b_contract.py` validates the v2 audit JSON, including all 912 tensors, four distinct layer signatures (29 regular recurrent, one recurrent with PLE, ten indexed attention, one MTP), the fused projection shapes and the 16 PLE vocabulary offsets. PLE has 160,003,086 logical rows and 160,003,584 physical rows (498 padding rows). This distinction matters for bounds checks and lookup addressing. The real audit JSON passes, as do seven negative mutations and the synthetic regression tests. This is a fixed structural contract for the audited model, not proof of forward semantics or a working native loader.
+
+```sh
+python3 tools/qwen4_35b_contract.py benchmarks/qwen4/iq2m-audit-v2.json
+python3 tests/test_qwen4_35b_contract.py
+```
+
+The upstream intake selects the Qwen3.6 layout for comparison and reports 363 unrecognized / 204 missing tensors; these are incompatible layouts, not missing bytes in the file. The actual engine port needs fused GDN projection ordering, HC injection/update semantics, indexed attention and PLE hashing from a matching llama.cpp reference implementation. The intake additionally reports ten mixed gate/up quantization pairs and unsupported native dense BF16/F32 paths; resolve these explicitly rather than reinterpreting their bytes. Disable MTP initially while preserving the trunk HC output path.
+
 ## Gate 1 — eager memory ownership
 - Compute a ledger from actual quantized tensor bytes: dense GPU weights, host experts, GPU expert cache, CPU/GPU scratch, stage buffers and context state. Track available RAM as well as VRAM, with explicit reserves. Do not copy a 24 GiB resident file into a second 24 GiB allocation.
 - One canonical host copy of CPU-resident quantized weights, loaded sequentially. Use bounded I/O buffers; release temporary copies. Pin only bounded staging buffers first, not all host weights unless measured feasible. Fail before allocation if budget is insufficient; report precise quantities.
@@ -59,7 +70,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 ## Roadmap
 - [x] Separate development branch and metadata inventory tool.
 - [x] Real IQ2_M header/byte audit on reference PC (no structural issues).
-- [ ] Exact layer and PLE metadata reconciliation; intake and tokenizer oracle.
+- [x] Exact layer and PLE structural reconciliation; real intake inventory.
+- [ ] Reference implementation oracle for fused tensor semantics and tokenizer.
 - [ ] Resident memory loader and measured cold-start budget.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
