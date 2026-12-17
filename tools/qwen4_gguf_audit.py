@@ -13,6 +13,7 @@ def audit(path):
     size = path.stat().st_size
     arch = model.metadata.get("general.architecture")
     groups = {}
+    layers = collections.defaultdict(list)
     types = collections.defaultdict(lambda: {"count": 0, "bytes": 0})
     issues = []
     intervals = []
@@ -23,6 +24,9 @@ def audit(path):
         names.add(t.name)
         match = re.match(r"^blk\.(\d+)\.(.*)$", t.name)
         group = match.group(2) if match else t.name
+        if match:
+            layers[int(match.group(1))].append({"name": group, "type": t.type_name,
+                                                  "shape": t.shape})
         key = (group, t.type_name, tuple(t.shape))
         entry = groups.setdefault(key, {"name": group, "type": t.type_name,
                                         "shape": t.shape, "count": 0,
@@ -51,7 +55,8 @@ def audit(path):
     for key, value in sorted(model.metadata.items()):
         if key.startswith(("general.", str(arch) + ".", "split.", "tokenizer.")):
             if isinstance(value, list):
-                metadata[key] = {"array_count": len(value)}
+                metadata[key] = (value if key.startswith(str(arch) + ".") and len(value) <= 128
+                                 else {"array_count": len(value)})
             elif key.startswith("tokenizer.") and isinstance(value, str) and len(value) > 1024:
                 metadata[key] = {"string_length": len(value)}
             else:
@@ -63,10 +68,25 @@ def audit(path):
             if line.startswith("MemAvailable:"):
                 available = int(line.split()[1]) * 1024
                 break
+    signatures = collections.defaultdict(list)
+    for layer, tensors in sorted(layers.items()):
+        signature = tuple(sorted((t["name"], tuple(t["shape"])) for t in tensors))
+        signatures[signature].append(layer)
+    layer_layouts = [{"layers": layer_ids,
+                      "tensors": [{"name": name, "shape": list(shape)}
+                                  for name, shape in sig]}
+                     for sig, layer_ids in signatures.items()]
+    ple = sum(v["bytes"] for v in groups.values() if v["name"] == "per_layer_token_embd.weight")
+    experts = sum(v["bytes"] for v in groups.values()
+                  if v["name"] in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"))
+    total = sum(v["bytes"] for v in types.values())
     return {"file": str(path), "file_bytes": size, "file_gib": round(size / 2**30, 3),
             "architecture": arch, "tensor_count": len(model.tensors),
             "header_bytes": model.data_start, "alignment": model.alignment,
-            "known_payload_bytes": sum(v["bytes"] for v in types.values()),
+            "known_payload_bytes": total,
+            "payload_by_role_bytes": {"ple": ple, "routed_experts": experts,
+                                      "other": total - ple - experts},
+            "layer_layouts": layer_layouts,
             "host_mem_available_bytes": available,
             "metadata": metadata, "types": dict(sorted(types.items())),
             "tensor_groups": sorted(groups.values(), key=lambda v: (v["name"], v["type"], v["shape"])),
