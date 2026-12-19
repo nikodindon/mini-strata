@@ -86,7 +86,42 @@ nvcc -std=c++17 -O2 -arch=sm_75 -DSTRATA_Q4_RESIDENT_CUDA -Iinclude -x cu tools/
 
 Local checks: CPU compile with warnings as errors, anonymous-buffer/bounded-read/EOF self-test, sparse synthetic 912-tensor directory and truncated-file rejection. The CUDA compilation/execution and real resident footprint still need the SM75 desktop; local CUDA branch was syntax-checked only with mock API declarations.
 
+### Real SM75 resident result (2026-12-19)
+
+The reference desktop successfully built and ran the CUDA probe with the real IQ2_M GGUF and MTP skipped. It loaded 25,025,610,240 bytes in 339.851 s.
+
+| Metric | Measurement |
+|---|---:|
+| PLE RAM payload | 10,986.6 MiB |
+| Routed expert RAM payload | 10,452 MiB |
+| Dense VRAM payload | 2,427.71 MiB |
+| CUDA free before / after | 3,500 / 1,072 MiB |
+| Process RSS after load | 22,130,276 KiB |
+| Host available after verification | 7,928,912 KiB |
+| PLE resident pages | 2,812,563 / 2,812,563 |
+| Expert resident pages | 2,675,712 / 2,675,712 |
+| Process swap after verification | 4,392 KiB |
+
+Sample weight check passed. The two host arenas were fully resident at the instant of the mincore measurement. Swap was not zero, and this is not a cold disk benchmark: the load reported only 61,440 bytes of physical reads charged to the process despite ~25 GB of logical reads. Page-cache hits and system activity must be distinguished from cold HDD throughput. Full-weight integrity, sustained no-page-in inference, and budget for runtime buffers are still unqualified.
+
 ## Gate 2 — numerical reference
+
+### Raw embedding gather
+
+`include/strata/qwen4/embedding.hpp` implements CPU IQ4_NL and Q8_0 row decoding and the 16-head PLE gather (128 values per head, contiguous 2048 output floats). It accepts a row reader so the same function can later read the resident arena. It does not apply PLE scaling, HC expansion, learned projection or recurrent state yet. Synthetic tests cover nibble order, Q8 signed bytes, FP16 subnormal/negative scales, gathering order and out-of-bounds rejection.
+
+`tools/qwen4_embedding_probe.cpp` uses the real GGUF metadata and selected mapped rows, comparing raw values to the exact reference GGML dequantizers. This is a lightweight targeted test, not a second full resident load. It requires the matching llama.cpp GGML library (b12974) only as an oracle. Nine token/history cases cover BOS-like missing history, EOS boundaries and high token IDs; 18,432 scalar comparisons per tensor role, requiring finite values and zero maximum absolute difference. Native self-test and C++ compile against the reference header pass locally; real-model numerical parity remains to be run on the reference PC.
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests/test_qwen4_embedding.cpp -o /tmp/q4-embed-test
+/tmp/q4-embed-test
+LLAMA=/mnt/data/sda1/llama.cpp2
+LIBDIR=$(dirname "$(find "$LLAMA/build" -name libggml-base.so -print -quit)")
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -I"$LLAMA/ggml/include" \\
+  tools/qwen4_embedding_probe.cpp -L"$LIBDIR" -Wl,-rpath,"$LIBDIR" -lggml-base -o /tmp/q4-embed
+/tmp/q4-embed "$MODEL"
+```
+
 - Use llama.cpp with the identical GGUF, tokenizer, template and deterministic forced tokens / sampling. Save token IDs and full logits where supported; record build revision, quant and parameters.
 - Test each actual quant type against the reference dequantization and CPU dot product, then SM75 DP4A kernels. Compare layout, attention / recurrent state (if relevant), router top-k and logits; compare prefill vs decode and chunk partitions.
 - Validate a cold run and repeated reset/continuation. Do not declare parity from text resemblance alone.
@@ -110,7 +145,10 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Isolated CPU PLE hash implementation and vector tests.
 - [x] Real Qwen4 tokenizer ID parity against llama-tokenize (22/22 tested cases).
 - [x] Standalone native resident-weight allocation probe and CPU self-test.
-- [ ] Real SM75 resident memory load, transfer, footprint and cold-start qualification.
+- [x] Real SM75 resident memory load, transfer and snapshot footprint (warm page cache).
+- [ ] Cold-start and sustained no-page-in qualification.
+- [x] Native CPU raw embedding gather and synthetic tests.
+- [ ] Real GGML raw embedding parity.
 - [ ] Integrate resident weight ownership with forward engine.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
