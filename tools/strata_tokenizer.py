@@ -102,11 +102,11 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "deepseek3", or
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen4", "deepseek3", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
-        return "qwen35"
+    if p in ("qwen35", "qwen4"):
+        return p
     if p.startswith("deepseek"):
         return "deepseek3"
     return None
@@ -212,6 +212,10 @@ class Tokenizer:
         bytes) goes to _bpe_heap, which applies the same merges in the same order without rescanning every pair
         after each merge (#268: that rescan is O(n^2) and took seconds on an 8K-character CJK run).
         """
+        # Qwen4 (llama.cpp b12974): use an exact whole-piece vocabulary hit
+        # before running ranked BPE. The merge list is still used on misses.
+        if self.pre == "qwen4" and word in self.ids:
+            return [word]
         if len(word) > self.HEAP_MIN:
             return self._bpe_heap(word)
         # `self` is read ONCE, here.  #1385: an interpreter (CPython 3.14.4) was seen handing this frame an int
