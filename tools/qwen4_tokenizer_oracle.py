@@ -52,10 +52,19 @@ def main():
     for i, sample in enumerate(samples):
         for special in (False, True):
             command = [str(a.llama_tokenize.resolve()), "-m", str(a.model.resolve()),
-                       "--stdin", "--ids", "--no-bos", "--no-escape",
-                       "--parse-special" if special else "--no-parse-special"]
+                       "--stdin", "--ids", "--no-bos", "--no-escape"]
+            # llama-tokenize b12974 parses special tokens by default.
+            # --parse-special is reserved for llama-imatrix in this revision.
+            if not special:
+                command.append("--no-parse-special")
             result = subprocess.run(command, input=sample, text=True,
-                                    capture_output=True, timeout=180, check=True)
+                                    capture_output=True, timeout=180)
+            if result.returncode:
+                raise RuntimeError(
+                    f"llama-tokenize failed: case={i}, special={special}, "
+                    f"exit={result.returncode}\n{result.stderr.strip()}\n"
+                    f"stdout: {result.stdout.strip()}"
+                )
             want = json.loads(result.stdout.strip())
             if not isinstance(want, list) or not all(type(t) is int for t in want):
                 raise ValueError("unexpected llama-tokenize stdout: " + result.stdout)
