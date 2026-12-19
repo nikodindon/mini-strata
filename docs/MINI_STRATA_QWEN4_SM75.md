@@ -45,6 +45,23 @@ python3 tests/test_qwen4_35b_contract.py
 
 The upstream intake selects the Qwen3.6 layout for comparison and reports 363 unrecognized / 204 missing tensors; these are incompatible layouts, not missing bytes in the file. The actual engine port needs fused GDN projection ordering, HC injection/update semantics, indexed attention and PLE hashing from a matching llama.cpp reference implementation. The intake additionally reports ten mixed gate/up quantization pairs and unsupported native dense BF16/F32 paths; resolve these explicitly rather than reinterpreting their bytes. Disable MTP initially while preserving the trunk HC output path.
 
+### Reference semantics (2026-12-19)
+
+Reference: user's clean llama.cpp checkout `b12974` (commit `72a780e`), particularly `src/models/qwen4exp.cpp` and `src/llama-vocab.cpp`. Source checked at that tag. Key facts:
+
+- `qwen4` uses the QWEN35 regex but bypasses ranked merging for an exact byte-mapped vocabulary hit on an entire pre-token piece. Otherwise the ordinary BPE path applies. The Python tokenizer now dispatches this separately from Qwen3.5. Run the vocabulary-only oracle below; a round trip alone does not establish parity.
+- Fused GDN QKVZ output: Q 2048, K 2048, V 4096, Z 4096. Only QKV traverses the causal convolution, then SiLU; Q/K L2 norm precedes recurrent attention, Z gates the normalized recurrent output. Fused beta/alpha rows are 32 + 32, in that order. Beta uses sigmoid; alpha uses softplus after adding dt bias, then multiplication by stored A.
+- HC: four 2048-dimensional streams, each RMS-normalized with stored gamma (already folded). The fused low-rank and injection projections are 256 + 4; both receive a factor 1/4. The low-rank path is SiLU then up-projection; the mixed input is the mean of normalized streams gated by sigmoid. Residual update adds the block output to each stream weighted by twice sigmoid(injection). The final HC mixer replaces a conventional output norm.
+- PLE: 8 bigram and 8 trigram heads. Current token and up to two predecessors are hashed with wrapping uint64 products and XOR; per-head modulo plus offset yields a row index. A missing predecessor or PLE EOS cuts older history, not the current token's context. PLE EOS is metadata-defined (248044 in the audited file), not inferred from chat termination. `include/strata/qwen4/ple_hash.hpp` implements text-only row addressing without cache ownership. CPU tests compare six vectors independently calculated in Python and test bounds and invalid metadata. Actual embedding lookup, state lifecycle, CUDA and model-level parity remain unvalidated.
+
+```sh
+python3 tools/qwen4_tokenizer_oracle.py --model "$MODEL" \\
+  --llama-tokenize /mnt/data/sda1/llama.cpp2/build/bin/llama-tokenize \\
+  --out benchmarks/qwen4/tokenizer-parity.json
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests/test_qwen4_ple_hash.cpp -o /tmp/qwen4-ple-test
+/tmp/qwen4-ple-test
+```
+
 ## Gate 1 — eager memory ownership
 - Compute a ledger from actual quantized tensor bytes: dense GPU weights, host experts, GPU expert cache, CPU/GPU scratch, stage buffers and context state. Track available RAM as well as VRAM, with explicit reserves. Do not copy a 24 GiB resident file into a second 24 GiB allocation.
 - One canonical host copy of CPU-resident quantized weights, loaded sequentially. Use bounded I/O buffers; release temporary copies. Pin only bounded staging buffers first, not all host weights unless measured feasible. Fail before allocation if budget is insufficient; report precise quantities.
@@ -71,7 +88,9 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Separate development branch and metadata inventory tool.
 - [x] Real IQ2_M header/byte audit on reference PC (no structural issues).
 - [x] Exact layer and PLE structural reconciliation; real intake inventory.
-- [ ] Reference implementation oracle for fused tensor semantics and tokenizer.
+- [x] Inspect matching reference source for fused tensor semantics and tokenizer.
+- [x] Isolated CPU PLE hash implementation and vector tests.
+- [ ] Real Qwen4 tokenizer ID parity against llama-tokenize.
 - [ ] Resident memory loader and measured cold-start budget.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
