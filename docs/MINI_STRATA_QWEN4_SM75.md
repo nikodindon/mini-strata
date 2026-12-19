@@ -68,6 +68,24 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests/test_qwen4_ple_hash.cpp -o /tmp
 - The target is analogous to disabling lazy loading, not necessarily disabling mmap: if using mmap, demonstrate residency and absence of weight page-ins during measured requests. If using eager read, avoid keeping an additional full file copy in process memory. Measure RSS/PSS, swap, major faults and disk reads before/after warmup. No cache-drop commands or privileged tuning required.
 - Start at 2K–4K context, native weights intact, no MTP, no experimental reuse or Turbo3 until baseline is correct.
 
+### Resident-weight probe, first allocation gate
+
+The reference desktop reported `TOKENIZER PARITY: 22/22` for eleven samples with special parsing enabled and disabled; the synthetic tokenizer and native PLE hash tests passed too. This validates the tested token IDs, not every possible prompt.
+
+`tools/qwen4_resident_probe.cpp` uses the native GGUF reader to calculate aligned allocations for the audited single-file 35B layout. Run the existing full structural audit/contract before using it. It excludes block 40 (30 tensors), places the PLE table and 120 routed expert matrices in two anonymous RAM arenas, and all 761 other trunk/global tensors in one CUDA arena. No conversion or duplicate permanent full-weight copy. Sequential file-offset reads go straight to host allocations or through a bounded 8 MiB staging buffer into VRAM. Stock Linux page-cache activity during load is possible. The GGUF mapping is closed before allocation and the input file is closed before resident verification. Do not edit the file during the test.
+
+The load defaults to device 0, requires at least 2048 MiB estimated available host headroom and 768 MiB driver-reported GPU headroom before starting, and aborts at periodic checkpoints if the host reserve is breached. These are conservative probe defaults, not a guarantee against concurrent allocations, cgroup limits or swap. Host memory is not pinned. It reports RSS, swap, major faults, read_bytes, GPU free memory and current mincore residency. It compares first/last up to 16 bytes of every loaded tensor, not a full checksum. Arenas are freed on exit; this is a standalone loading experiment, not yet integrated with forward inference or expert cache.
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tools/qwen4_resident_probe.cpp -o /tmp/q4-plan
+/tmp/q4-plan --self-test
+/tmp/q4-plan "$MODEL" --plan
+nvcc -std=c++17 -O2 -arch=sm_75 -DSTRATA_Q4_RESIDENT_CUDA -Iinclude -x cu tools/qwen4_resident_probe.cpp -o /tmp/q4-load
+/tmp/q4-load "$MODEL" --load
+```
+
+Local checks: CPU compile with warnings as errors, anonymous-buffer/bounded-read/EOF self-test, sparse synthetic 912-tensor directory and truncated-file rejection. The CUDA compilation/execution and real resident footprint still need the SM75 desktop; local CUDA branch was syntax-checked only with mock API declarations.
+
 ## Gate 2 — numerical reference
 - Use llama.cpp with the identical GGUF, tokenizer, template and deterministic forced tokens / sampling. Save token IDs and full logits where supported; record build revision, quant and parameters.
 - Test each actual quant type against the reference dequantization and CPU dot product, then SM75 DP4A kernels. Compare layout, attention / recurrent state (if relevant), router top-k and logits; compare prefill vs decode and chunk partitions.
@@ -90,8 +108,10 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Exact layer and PLE structural reconciliation; real intake inventory.
 - [x] Inspect matching reference source for fused tensor semantics and tokenizer.
 - [x] Isolated CPU PLE hash implementation and vector tests.
-- [ ] Real Qwen4 tokenizer ID parity against llama-tokenize.
-- [ ] Resident memory loader and measured cold-start budget.
+- [x] Real Qwen4 tokenizer ID parity against llama-tokenize (22/22 tested cases).
+- [x] Standalone native resident-weight allocation probe and CPU self-test.
+- [ ] Real SM75 resident memory load, transfer, footprint and cold-start qualification.
+- [ ] Integrate resident weight ownership with forward engine.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
 - [ ] Long-context and reusable state qualification.
