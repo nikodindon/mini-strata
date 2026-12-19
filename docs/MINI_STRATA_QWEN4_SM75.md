@@ -126,6 +126,28 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -I"$LLAMA/ggml/include" \\
 - Test each actual quant type against the reference dequantization and CPU dot product, then SM75 DP4A kernels. Compare layout, attention / recurrent state (if relevant), router top-k and logits; compare prefill vs decode and chunk partitions.
 - Validate a cold run and repeated reset/continuation. Do not declare parity from text resemblance alone.
 
+### Real embedding parity (2026-12-19)
+
+The reference desktop compiled both native test and GGML oracle against its matching llama.cpp checkout. All nine token/history cases passed: PLE IQ4_NL 18,432 scalar values, token Q8_0 18,432 scalar values, both max absolute difference zero. This confirms raw row decoding and the sample gathers, not PLE projections, scaling, recurrent state or full inference.
+
+### Hyper-connections: CPU baseline
+
+`include/strata/qwen4/hyper_connection.hpp` implements the four-stream initialization, per-stream RMS normalization with already-folded gamma, fused low-rank/injection projection scaled by 1/4, SiLU, up-projection, sigmoid-gated mean, and residual scatter weighted by 2*sigmoid(inject). The final mixer omits injection. Supports native Q8_0 trunk matrix rows and BF16 final mixer rows. This is a scalar correctness baseline with floating-point activations; no GPU or quantized-activation matvec yet.
+
+`tools/qwen4_hc_probe.cpp` uses real weights and compares six sampled mixers (layer 0 attention and FFN, layers 1 and 3 attention, layer 39 FFN, output head) against an independent GGML F32 graph with reference-dequantized weights. Inputs are a real token embedding replicated into four streams and a deterministic variant with distinct streams, not actual later-layer activations. It reports per-stage max absolute error, RMSE and number outside the tolerance abs(native-ref) <= 0.0002 + 0.0002*abs(ref). Intermediate normalization, projection, SiLU, gates, mixture, injection and residual combination are checked. This does not qualify the optimized llama.cpp quantized activation path or end-to-end logits.
+
+Local synthetic tests passed (including nonzero gate and injection cases); ASan/UBSan passed with leak detection disabled due to sandbox restrictions. The oracle compiled against the matching GGML headers; actual linked graph execution awaits the reference desktop.
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests/test_qwen4_hc.cpp -o /tmp/q4-hc-test
+/tmp/q4-hc-test
+LLAMA=/mnt/data/sda1/llama.cpp2
+LIBDIR=$(dirname "$(find "$LLAMA/build" -name libggml-base.so -print -quit)")
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -I"$LLAMA/ggml/include" \\
+  tools/qwen4_hc_probe.cpp -L"$LIBDIR" -Wl,-rpath,"$LIBDIR" -lggml-cpu -lggml-base -o /tmp/q4-hc
+/tmp/q4-hc "$MODEL"
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
@@ -148,7 +170,9 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Real SM75 resident memory load, transfer and snapshot footprint (warm page cache).
 - [ ] Cold-start and sustained no-page-in qualification.
 - [x] Native CPU raw embedding gather and synthetic tests.
-- [ ] Real GGML raw embedding parity.
+- [x] Real GGML raw embedding parity (36,864 float values, zero difference).
+- [x] CPU HC mix/combine and final mixer implementation, synthetic tests.
+- [ ] Real HC F32 graph parity on sampled trunk and head weights.
 - [ ] Integrate resident weight ownership with forward engine.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
