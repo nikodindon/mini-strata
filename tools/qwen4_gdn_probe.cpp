@@ -1,7 +1,8 @@
-// Real Qwen4 GDN recurrent-core parity. GGML supplies the fused projections
-// to both paths; projection arithmetic is NOT part of the native comparison.
+// Default: recurrent core with common GGML input projections.
+// --full: independent scalar native and GGML F32-activation projections.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/gated_delta.hpp"
+#include "strata/qwen4/dense_projection.hpp"
 #include "ggml-cpu.h"
 #include <iostream>
 
@@ -49,6 +50,43 @@ static ggml_tensor* weight(ggml_context* c,const GgufFile& g,const std::string& 
     std::memcpy(a->data,g.tensor_data(t),ggml_nbytes(a));
     return a;
 }
+static DenseProjection native_weight(const GgufFile& g,const std::string& n,
+                                     size_t in,size_t out) {
+    auto t=checked(g,n,{in,out});
+    DenseProjection m{t.type,reinterpret_cast<const uint8_t*>(g.tensor_data(t)),
+                      size_t(tensor_payload_bytes(t)),in,out};
+    m.validate();
+    return m;
+}
+static ggml_tensor* f32_weight(ggml_context* c,const DenseProjection& m,bool& ok) {
+    const size_t row=m.validate();
+    auto* a=ggml_new_tensor_2d(c,GGML_TYPE_F32,m.in,m.out);
+    auto* dst=static_cast<float*>(a->data);
+    const auto* tr=ggml_get_type_traits(static_cast<ggml_type>(m.type));
+    if(m.type!=0 && (!tr || !tr->to_float)) throw std::runtime_error("missing dequant reference");
+    std::vector<float> decoded(m.in);
+    float maxabs=0;
+    size_t bad=0,exact=0;
+    for(size_t r=0;r<m.out;++r) {
+        const auto* src=m.data+r*row;
+        auto* ref=dst+r*m.in;
+        if(m.type==0) std::memcpy(ref,src,row);
+        else tr->to_float(src,ref,m.in);
+        decode_dense_row(m.type,src,row,decoded.data(),m.in);
+        for(size_t j=0;j<m.in;++j) {
+            if(!std::isfinite(decoded[j]) || !std::isfinite(ref[j]))
+                throw std::runtime_error("nonfinite decoded row");
+            const float d=std::abs(decoded[j]-ref[j]);
+            maxabs=std::max(maxabs,d);
+            exact+=d==0;
+            bad+=d>1e-6f+1e-6f*std::abs(ref[j]);
+        }
+    }
+    std::cout<<"  WEIGHT type="<<m.type<<" values="<<m.in*m.out
+             <<" exact="<<exact<<" max_abs="<<maxabs<<" outside="<<bad<<'\n';
+    ok=bad==0&&ok;
+    return a;
+}
 static void compute(ggml_context* c,std::initializer_list<ggml_tensor*> outputs) {
     auto* graph=ggml_new_graph(c);
     for(auto* a:outputs) ggml_build_forward_expand(graph,a);
@@ -78,7 +116,9 @@ static void append(std::vector<float>& a,const std::vector<float>& b) {
 }
 static bool run_chunk(const W& w,const std::vector<float>& qkvz,
                       const std::vector<float>& ba,size_t first,size_t nt,
-                      GdnState& native,GdnState& ref) {
+                      GdnState& native,GdnState& ref,
+                      const std::vector<float>& nqkvz,const std::vector<float>& nba,
+                      const DenseProjection* projection) {
     // Pack the continuation convolution input with the previous three raw QKV tokens.
     Context c(64u<<20);
     const size_t L=nt+W::K-1;
@@ -95,7 +135,9 @@ static bool run_chunk(const W& w,const std::vector<float>& qkvz,
         std::copy_n(b,W::HV,bt.data()+j*W::HV);
         std::copy_n(b+W::HV,W::HV,al.data()+j*W::HV);
         std::copy_n(p+W::C,W::V,z.data()+j*W::V);
-        auto r=native.step(w,{p,p+stride},{b,b+2*W::HV});
+        auto* np=nqkvz.data()+(first+j)*stride;
+        auto* nb=nba.data()+(first+j)*2*W::HV;
+        auto r=native.step(w,{np,np+stride},{nb,nb+2*W::HV});
         append(n.conv,r.conv); append(n.activated,r.activated);
         append(n.q,r.q); append(n.k,r.k); append(n.v,r.v);
         append(n.beta,r.beta); append(n.gate,r.gate);
@@ -121,11 +163,16 @@ static bool run_chunk(const W& w,const std::vector<float>& qkvz,
     auto* next=ggml_view_1d(c,delta,ref.matrix.size(),nt*W::V*4);
     auto* gated=ggml_mul(c,ggml_mul(c,ggml_rms_norm(c,output,w.eps),f32(c,w.norm,W::D)),
                          ggml_sigmoid(c,f32(c,z,W::D,W::HV,nt)));
-    compute(c,{gated,next});
+    bool ok=true;
+    ggml_tensor* projected=nullptr;
+    if(projection) {
+        projected=ggml_mul_mat(c,f32_weight(c,*projection,ok),
+                                ggml_reshape_2d(c,gated,W::V,nt));
+        compute(c,{projected,next});
+    } else compute(c,{gated,next});
     ref.matrix=get(next);
     for(size_t j=0;j<W::K-1;++j)
         for(size_t ch=0;ch<W::C;++ch) ref.history[j*W::C+ch]=packed[ch*L+nt+j];
-    bool ok=true;
     auto check=[&](const char* l,const std::vector<float>& a,ggml_tensor* b){ok=compare(l,a,get(b))&&ok;};
     std::cout<<" CHUNK first="<<first<<" tokens="<<nt<<'\n';
     check("conv",n.conv,raw); check("silu",n.activated,act);
@@ -134,10 +181,12 @@ static bool run_chunk(const W& w,const std::vector<float>& qkvz,
     check("recurrent",n.output,output);check("gated",n.gated,gated);
     ok=compare("state",native.matrix,ref.matrix)&&ok;
     ok=compare("history",native.history,ref.history)&&ok;
+    if(projection) check("ssm_out",projection->project(n.gated,nt),projected);
     return ok;
 }
 int main(int argc,char** argv) {
-    if(argc!=2) {std::cerr<<"usage: q4-gdn MODEL.gguf\n";return 2;}
+    const bool full=argc==3 && std::string(argv[2])=="--full";
+    if(argc!=2 && !full) {std::cerr<<"usage: q4-gdn MODEL.gguf [--full]\n";return 2;}
     try {
         GgufFile g(argv[1]);
         auto* arch=g.get("general.architecture");
@@ -158,30 +207,46 @@ int main(int argc,char** argv) {
             std::vector<float> x(N*T);
             for(size_t t=0;t<T;++t) for(size_t j=0;j<N;++j)
                 x[t*N+j]=0.1f*std::sin(float(j+17*t)*0.013f)+0.05f*std::cos(float(j+31*t)*0.071f);
-            std::vector<float> qkvz,ba;
+            std::vector<float> qkvz,ba,nqkvz,nba;
+            std::cout<<"GDN layer="<<layer<<(full?" (independent F32 projections)":" (GGML projected input)")<<'\n';
+            DenseProjection proj{};
+            if(full) proj=native_weight(g,p+"ssm_out.weight",W::V,N);
             {
-                Context c(64u<<20);
+                Context c((full?160u:64u)<<20);
                 auto* input=f32(c,x,N,T);
-                auto* q=ggml_mul_mat(c,weight(c,g,p+"attn_qkv_gate.weight",N,W::C+W::V),input);
-                auto* b=ggml_mul_mat(c,weight(c,g,p+"ssm_beta_alpha.weight",N,2*W::HV),input);
+                ggml_tensor *q,*b;
+                if(full) {
+                    auto qm=native_weight(g,p+"attn_qkv_gate.weight",N,W::C+W::V);
+                    auto bm=native_weight(g,p+"ssm_beta_alpha.weight",N,2*W::HV);
+                    nqkvz=qm.project(x,T);nba=bm.project(x,T);
+                    q=ggml_mul_mat(c,f32_weight(c,qm,ok),input);
+                    b=ggml_mul_mat(c,f32_weight(c,bm,ok),input);
+                } else {
+                    q=ggml_mul_mat(c,weight(c,g,p+"attn_qkv_gate.weight",N,W::C+W::V),input);
+                    b=ggml_mul_mat(c,weight(c,g,p+"ssm_beta_alpha.weight",N,2*W::HV),input);
+                }
                 compute(c,{q,b}); qkvz=get(q); ba=get(b);
+                if(full) {
+                    ok=compare("qkv_gate projection",nqkvz,qkvz)&&ok;
+                    ok=compare("beta_alpha projection",nba,ba)&&ok;
+                } else {nqkvz=qkvz;nba=ba;}
             }
-            std::cout<<"GDN layer="<<layer<<" (GGML projected input)\n";
             GdnState native,ref;
-            ok=run_chunk(w,qkvz,ba,0,3,native,ref)&&ok;
-            ok=run_chunk(w,qkvz,ba,3,4,native,ref)&&ok;
+            ok=run_chunk(w,qkvz,ba,0,3,native,ref,nqkvz,nba,full?&proj:nullptr)&&ok;
+            ok=run_chunk(w,qkvz,ba,3,4,native,ref,nqkvz,nba,full?&proj:nullptr)&&ok;
             // Reset and replay must reproduce the native state bit-exactly.
             auto previous=native.matrix; auto hist=native.history;
             native.reset();
             for(size_t t=0;t<T;++t) {
-                auto* q=qkvz.data()+t*(W::C+W::V); auto* b=ba.data()+t*2*W::HV;
+                auto* q=nqkvz.data()+t*(W::C+W::V); auto* b=nba.data()+t*2*W::HV;
                 native.step(w,{q,q+W::C+W::V},{b,b+2*W::HV});
             }
             bool reproducible=previous==native.matrix && hist==native.history;
             std::cout<<" RESET_REPLAY "<<(reproducible?"PASS":"FAIL")<<'\n';
             ok=reproducible&&ok;
         }
-        std::cout<<"QWEN4 GDN RECURRENT CORE PARITY: "<<(ok?"PASS":"FAIL")<<'\n';
+        std::cout<<(full?"QWEN4 GDN FULL F32 PARITY: ":"QWEN4 GDN RECURRENT CORE PARITY: ")<<(ok?"PASS":"FAIL")<<'\n';
         return ok?0:1;
     } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }
+
