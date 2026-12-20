@@ -2,6 +2,7 @@
 // CPU correctness baseline for Qwen4's four-stream residual.
 // Matrix dimensions use GGUF order: input dimension first, output rows second.
 #include "strata/qwen4/embedding.hpp"
+#include "strata/qwen4/llama_dot.hpp"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -33,6 +34,9 @@ struct HcMatrix {
         if(!data || !in || !out || x.size()!=in || bytes%out)
             throw std::invalid_argument("invalid HC matrix dimensions");
         const size_t stride=bytes/out;
+#ifdef STRATA_Q4_LLAMA_DOT
+        y=llama_dot_project(type,data,stride,in,out,x,1);
+#else
         std::vector<float> row(in);
         y.resize(out);
         for(size_t r=0;r<out;++r) {
@@ -41,6 +45,7 @@ struct HcMatrix {
             for(size_t j=0;j<in;++j) sum+=double(row[j])*x[j];
             y[r]=float(sum);
         }
+#endif
     }
 };
 struct HcMix {
@@ -102,3 +107,4 @@ inline std::vector<float> hc_combine(const std::vector<float>& residual,
     return out;
 }
 } // namespace strata::qwen4
+
