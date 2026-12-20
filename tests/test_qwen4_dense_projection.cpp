@@ -46,6 +46,15 @@ int main() {
     std::vector<uint8_t> q8(34);q8[1]=0x3c;q8[2]=255;q8[33]=127;
     decode_dense_row(8,q8.data(),q8.size(),y.data(),32);
     assert(y[0]==-1 && y[31]==127);
+    const uint8_t bf[]={0x80,0x3f,0x00,0xc0};
+    decode_dense_row(30,bf,sizeof(bf),y.data(),2);
+    assert(y[0]==1 && y[1]==-2);
+    const uint8_t fp[]={0,0x3c,0,0xc0};
+    decode_dense_row(1,fp,sizeof(fp),y.data(),2);
+    assert(y[0]==1 && y[1]==-2);
+    uint8_t iq[18]={0,0x3c,0xf0};
+    decode_dense_row(20,iq,sizeof(iq),y.data(),32);
+    assert(y[0]==-127 && y[16]==113);
     const float w[]={1,2,3,-1,0,2};
     DenseProjection m{0,reinterpret_cast<const uint8_t*>(w),sizeof(w),3,2};
     assert(m.project({1,2,3,4,5,6},2)==std::vector<float>({14,5,32,8}));
