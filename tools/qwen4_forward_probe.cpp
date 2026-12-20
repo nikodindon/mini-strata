@@ -1,0 +1,220 @@
+// Fixed Qwen4 35B text-only CPU correctness runner. No GGML dependency.
+// All trunk weights are eagerly copied into anonymous host allocations.
+// Short-context, token-at-a-time, F32 activations; not a performance engine.
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/qwen4/hyper_connection.hpp"
+#include "strata/qwen4/gated_delta.hpp"
+#include "strata/qwen4/ple_hash.hpp"
+#include "strata/qwen4/ple_forward.hpp"
+#include "strata/qwen4/qsa.hpp"
+#include "strata/qwen4/moe.hpp"
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <cerrno>
+#include <memory>
+
+using namespace strata;
+using namespace strata::qwen4;
+static constexpr size_t N=2048, V=248320, C=8192, R=256, F=512, E=256, L=40;
+using Vec=std::vector<float>;
+static const MetaValue& meta(const GgufFile& g,const char* k) {
+    auto* p=g.get(k); if(!p)throw std::runtime_error(std::string("missing metadata ")+k);return *p;
+}
+static float opt(const GgufFile& g,const char* k,size_t layer=0) {
+    auto* p=g.get(k);if(!p)return 0;
+    return float(p->type==MetaType::ARRAY?p->items.at(layer).num():p->num());
+}
+template<class T,size_t S> static void arr(const GgufFile& g,const char* k,std::array<T,S>& a) {
+    const auto& m=meta(g,k);if(m.type!=MetaType::ARRAY||m.items.size()!=S)throw std::runtime_error(k);
+    for(size_t i=0;i<S;++i){if(m.items[i].u>std::numeric_limits<T>::max())throw std::runtime_error(k);a[i]=T(m.items[i].u);}
+}
+static PleHashConfig hash_config(const GgufFile& g) {
+    PleHashConfig c{}; c.logical_rows=160003086;c.physical_rows=160003584;c.vocab_size=V;
+    c.eos=int32_t(meta(g,"qwen4exp.ple.eos_token_id").u);
+    arr(g,"qwen4exp.ple.layer_multipliers",c.multipliers);
+    arr(g,"qwen4exp.ple.head_offsets",c.offsets);
+    arr(g,"qwen4exp.ple.head_vocab_sizes",c.sizes);return c;
+}
+struct Stored {
+    TensorInfo info;
+    std::unique_ptr<uint8_t[]> data;
+    size_t bytes;
+};
+class Resident {
+    std::map<std::string,Stored> weights;
+public:
+    explicit Resident(const GgufFile& g) {
+        std::vector<const TensorInfo*> order;
+        uint64_t total=0;
+        for(auto& t:g.tensors()) {
+            if(t.name.rfind("blk.40.",0)==0)continue;
+            auto n=tensor_payload_bytes(t);
+            if(!n||t.offset>g.file_size()-g.data_start()||n>g.file_size()-g.data_start()-t.offset||n>SIZE_MAX-total)
+                throw std::runtime_error("invalid tensor extent "+t.name);
+            total+=n;order.push_back(&t);
+        }
+        // Exactly the audited trunk, excluding the optional MTP layer.
+        if(order.size()!=882)throw std::runtime_error("unexpected trunk tensor count");
+        std::ifstream mem("/proc/meminfo");std::string line;uint64_t available=0;
+        while(std::getline(mem,line))if(line.rfind("MemAvailable:",0)==0)available=std::stoull(line.substr(13))*1024;
+        if(!available||available<total+(uint64_t(1)<<30))throw std::runtime_error("not enough available RAM for resident trunk + 1 GiB margin");
+        std::sort(order.begin(),order.end(),[](auto* a,auto* b){return a->offset<b->offset;});
+        std::ifstream file(g.path(),std::ios::binary);
+        if(!file)throw std::runtime_error("cannot open model");
+        uint64_t done=0,next=1ull<<30;
+        std::cout<<"RESIDENT_LOAD bytes="<<total<<std::endl;
+        for(auto* t:order) {
+            size_t n=tensor_payload_bytes(*t);
+            // No zero-fill of the entire table before reading.
+            Stored s{*t,std::unique_ptr<uint8_t[]>(new uint8_t[n]),n};
+            file.seekg(g.data_start()+t->offset);
+            for(size_t off=0;off<n;) {
+                size_t step=std::min(n-off,size_t(8)<<20);
+                if(!file.read(reinterpret_cast<char*>(s.data.get()+off),step))throw std::runtime_error("short read "+t->name);
+                off+=step;done+=step;
+                if(done>=next){std::cout<<"LOAD_MIB="<<(done>>20)<<std::endl;next=done+(1ull<<30);}
+            }
+            weights.emplace(t->name,std::move(s));
+        }
+        std::cout<<"RESIDENT_LOADED bytes="<<done<<std::endl;
+    }
+    const Stored& get(const std::string& k,const std::vector<uint64_t>& shape) const {
+        auto i=weights.find(k);
+        if(i==weights.end()||i->second.info.shape!=shape)throw std::runtime_error("unexpected tensor "+k);
+        return i->second;
+    }
+    DenseProjection mat(const std::string& k,size_t in,size_t out)const {
+        auto& t=get(k,out==1?std::vector<uint64_t>{in}:std::vector<uint64_t>{in,out});
+        DenseProjection m{t.info.type,t.data.get(),t.bytes,in,out};m.validate();return m;
+    }
+    Vec small(const std::string& k,const std::vector<uint64_t>& shape)const {
+        auto& t=get(k,shape);Vec v(t.info.elements());
+        if(t.info.type!=0&&t.info.type!=1&&t.info.type!=30)throw std::runtime_error("unexpected scalar type "+k);
+        decode_dense_row(t.info.type,t.data.get(),t.bytes,v.data(),v.size());return v;
+    }
+    DenseProjection expert(const std::string& k,size_t in,size_t out,size_t id)const {
+        auto& t=get(k,{in,out,E});size_t bytes=dense_row_bytes(t.info.type,in)*out;
+        if(id>=E||t.bytes!=bytes*E)throw std::runtime_error("invalid bank "+k);
+        return {t.info.type,t.data.get()+id*bytes,bytes,in,out};
+    }
+};
+static HcMix mix(const Resident& w,const std::string& p,const Vec& x,float eps,bool inject) {
+    auto d=w.mat(p+(inject?"_down_inject.weight":"_down.weight"),C,R+(inject?4:0));
+    auto u=w.mat(p+"_up.weight",R,C);
+    return hc_mix(x,w.small(p+"_norm.weight",{C}),{d.type,d.data,d.bytes,d.in,d.out},
+        {u.type,u.data,u.bytes,u.in,u.out},eps,inject);
+}
+struct Forward {
+    const Resident& w; const GgufFile& g;
+    float eps,scale,renorm;
+    PleHashConfig cfg;PleHash hash;
+    PleState ple;
+    std::array<std::unique_ptr<GdnState>,L> gdn;
+    std::array<QsaState,L> qsa;
+    int32_t prev1=-1,prev2=-1;
+    size_t pos=0;
+    Forward(const Resident& weights,const GgufFile& model):w(weights),g(model),
+        eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
+        scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
+        cfg(hash_config(g)),hash(cfg) {
+        for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<GdnState>();
+    }
+    Vec step(int32_t id,bool trace) {
+        if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
+        auto& t=w.get("token_embd.weight",{N,V});
+        if(t.info.type!=8)throw std::runtime_error("unexpected embedding");
+        Vec emb(N);size_t stride=N/32*34;
+        decode_embedding_row(8,t.data.get()+size_t(id)*stride,stride,emb.data(),N);
+        Vec x=hc_init(emb);
+        for(size_t i=0;i<L;++i) {
+            std::string p="blk."+std::to_string(i)+".";
+            auto proj=[&](const char* name,size_t in,size_t out,const Vec& a){return w.mat(p+name,in,out).project(a,1);};
+            auto small=[&](const char* name,std::vector<uint64_t> shape){return w.small(p+name,shape);};
+            if(i==1) {
+                using P=PleWeights;P a;a.eps=eps;
+                auto& table=w.get("per_layer_token_embd.weight",{128,cfg.physical_rows});
+                if(table.info.type!=20||table.bytes!=size_t(cfg.physical_rows)*72)throw std::runtime_error("unexpected PLE storage");
+                auto raw=gather_ple(hash.rows(id,prev1,prev2),cfg.logical_rows,[&](uint32_t r,uint8_t* dst,size_t n){std::memcpy(dst,table.data.get()+size_t(r)*72,n);});
+                Vec e(raw.begin(),raw.end());
+                a.norm_key=small("ple_norm_key.weight",{C});a.norm_query=small("ple_norm_query.weight",{C});
+                a.norm_conv=small("ple_norm_conv.weight",{C});a.conv=small("ple_conv1d.weight",{P::K,C});
+                x=ple.step(a,proj("ple_key.weight",N,C,e),proj("ple_value.weight",N,N,e),x).output;
+            }
+            auto att=mix(w,p+"hc_attn",x,eps,true);Vec out;
+            if(gdn[i]) {
+                using G=GdnWeights;G a;a.eps=eps;
+                a.conv=small("ssm_conv1d.weight",{G::K,G::C});a.dt=small("ssm_dt.bias",{G::HV});
+                a.a=small("ssm_a",{G::HV});a.norm=small("ssm_norm.weight",{G::D});
+                auto r=gdn[i]->step(a,proj("attn_qkv_gate.weight",N,G::C+G::V,att.mixed),
+                                     proj("ssm_beta_alpha.weight",N,2*G::HV,att.mixed));
+                out=proj("ssm_out.weight",G::V,N,r.gated);
+            } else {
+                using Q=QsaWeights;Q a;a.eps=eps;a.base=float(meta(g,"qwen4exp.rope.freq_base").f);
+                if(float s=opt(g,"qwen4exp.attention.scale");s!=0)a.scale=s;
+                a.q_norm=small("attn_q_norm.weight",{Q::D});a.k_norm=small("attn_k_norm.weight",{Q::D});
+                a.iq_norm=small("indexer.q_norm.weight",{Q::I});a.ik_norm=small("indexer.k_norm.weight",{Q::I});
+                qsa[i].append(a,proj("attn_k.weight",N,Q::HK*Q::D,att.mixed),
+                    proj("attn_v.weight",N,Q::HK*Q::D,att.mixed),proj("indexer.k_proj.weight",N,Q::I,att.mixed));
+                auto r=qsa[i].query(a,proj("attn_q.weight",N,2*Q::H*Q::D,att.mixed),
+                    proj("indexer.q_proj.weight",N,Q::IH*Q::I,att.mixed));
+                out=proj("attn_output.weight",Q::H*Q::D,N,r.gated);
+            }
+            x=hc_combine(x,out,att);
+            auto f=mix(w,p+"hc_ffn",x,eps,true);
+            MoeExpert shared{w.mat(p+"ffn_gate_shexp.weight",N,F),w.mat(p+"ffn_up_shexp.weight",N,F),
+                w.mat(p+"ffn_down_shexp.weight",F,N)};
+            auto lookup=[&](size_t e){return MoeExpert{w.expert(p+"ffn_gate_exps.weight",N,F,e),
+                w.expert(p+"ffn_up_exps.weight",N,F,e),w.expert(p+"ffn_down_exps.weight",F,N,e)};};
+            auto m=moe_forward(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
+                shared,lookup,f.mixed,8,scale,renorm,opt(g,"qwen4exp.swiglu_clamp_exp",i),opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+            x=hc_combine(x,m.output,f);
+            double ss=0;for(float v:x){if(!std::isfinite(v))throw std::runtime_error("nonfinite residual "+p);ss+=double(v)*v;}
+            if(trace)std::cout<<"LAYER "<<i<<" rms="<<std::sqrt(ss/x.size())<<std::endl;
+        }
+        auto f=mix(w,"output_hc",x,eps,false);
+        auto logits=w.mat(g.find("output.weight")?"output.weight":"token_embd.weight",N,V).project(f.mixed,1);
+        prev2=prev1;prev1=id;++pos;return logits;
+    }
+};
+int main(int argc,char** argv) {
+    try {
+        if(argc<4||argc>131)throw std::runtime_error("usage: q4-forward MODEL OUTPUT.f32 TOKEN [TOKEN ...]");
+        std::vector<int32_t> ids;for(int i=3;i<argc;++i){size_t end=0;long v=std::stol(argv[i],&end);if(end!=std::strlen(argv[i])||v<0||v>=long(V))throw std::runtime_error("bad token");ids.push_back(int32_t(v));}
+        if(std::ifstream(argv[2],std::ios::binary).good())throw std::runtime_error("output already exists; choose a fresh path");
+        GgufFile g(argv[1]);
+        if(meta(g,"general.architecture").s!="qwen4exp"||meta(g,"qwen4exp.embedding_length").u!=N||
+           meta(g,"qwen4exp.block_count").u!=41||meta(g,"qwen4exp.expert_count").u!=E||
+           meta(g,"qwen4exp.expert_used_count").u!=8||opt(g,"qwen4exp.expert_group_count")>1||
+           meta(g,"qwen4exp.rope.dimension_count").u!=64||meta(g,"qwen4exp.attention.indexer.top_k").u!=2048||
+           meta(g,"qwen4exp.ple.ngram_size").u!=3||meta(g,"qwen4exp.ple.heads_per_ngram").u!=8||
+           meta(g,"qwen4exp.ple.conv_kernel").u!=4||g.find("per_layer_token_embd.scale"))
+            throw std::runtime_error("unsupported model contract");
+        std::array<uint32_t,4> sections{};arr(g,"qwen4exp.rope.dimension_sections",sections);
+        if(sections!=std::array<uint32_t,4>{11,11,10,0})throw std::runtime_error("unexpected rotary sections");
+        const auto& recurrent=meta(g,"qwen4exp.attention.recurrent_layers");
+        const auto& ratios=meta(g,"qwen4exp.attention.compress_ratios");
+        if(recurrent.items.size()!=41||ratios.items.size()!=41)throw std::runtime_error("invalid layer metadata");
+        for(size_t i=0;i<41;++i) {
+            const bool rec=i<L&&i%4!=3;
+            if(recurrent.items[i].u!=uint64_t(rec)||ratios.items[i].u!=(rec?0u:4u))
+                throw std::runtime_error("unexpected layer schedule");
+        }
+        const auto& ple_layers=meta(g,"qwen4exp.ple.layers");
+        if(ple_layers.items.size()!=1||ple_layers.items[0].u!=1)throw std::runtime_error("unexpected PLE layer");
+        Resident r(g);Forward f(r,g);
+        std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
+        if(!out)throw std::runtime_error("cannot open logits file");
+        for(size_t i=0;i<ids.size();++i) {
+            auto start=std::chrono::steady_clock::now();
+            auto logits=f.step(ids[i],i==0);
+            out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
+            if(!out)throw std::runtime_error("cannot write logits");
+            size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
+            std::cout<<"TOKEN pos="<<i<<" id="<<ids[i]<<" argmax="<<best<<" logit="<<logits[best]
+              <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
+        }
+        out.close();if(!out)throw std::runtime_error("logits close failed");
+        std::cout<<"QWEN4 NATIVE CPU FORWARD: COMPLETE (parity not yet established)"<<std::endl;
+    } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
+}
