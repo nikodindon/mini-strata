@@ -1,8 +1,9 @@
 #pragma once
 // Scalar CPU correctness path for F32 activations and GGUF weight rows.
-// No activation quantization, CUDA, or dependency on GGML's kernels.
+// Default: no activation quantization, CUDA, or dependency on GGML kernels.
 #include "embedding.hpp"
 #include "expert_quant.hpp"
+#include "llama_dot.hpp"
 #include <cstring>
 #include <vector>
 
@@ -94,6 +95,9 @@ struct DenseProjection {
         const size_t row=validate();
         if(!nt || nt>SIZE_MAX/in || nt>SIZE_MAX/out || x.size()!=nt*in)
             throw std::invalid_argument("invalid projection input");
+        #ifdef STRATA_Q4_LLAMA_DOT
+        return llama_dot_project(type,data,row,in,out,x,nt);
+#else
         std::vector<float> y(nt*out),w(in);
         for(size_t r=0;r<out;++r) {
             decode_dense_row(type,data+r*row,row,w.data(),in);
@@ -105,6 +109,8 @@ struct DenseProjection {
             }
         }
         return y;
+#endif
     }
 };
 } // namespace strata::qwen4
+
