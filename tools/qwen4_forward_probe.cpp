@@ -3,6 +3,12 @@
 // Short-context, token-at-a-time, F32 activations; not a performance engine.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/hyper_connection.hpp"
+#ifdef STRATA_Q4_LLAMA_HC_GRAPH
+#ifndef STRATA_Q4_LLAMA_DOT
+#error "STRATA_Q4_LLAMA_HC_GRAPH requires STRATA_Q4_LLAMA_DOT"
+#endif
+#include "strata/qwen4/hc_graph.hpp"
+#endif
 #include "strata/qwen4/gated_delta.hpp"
 #include "strata/qwen4/ple_hash.hpp"
 #include "strata/qwen4/ple_forward.hpp"
@@ -103,8 +109,20 @@ public:
 static HcMix mix(const Resident& w,const std::string& p,const Vec& x,float eps,bool inject) {
     auto d=w.mat(p+(inject?"_down_inject.weight":"_down.weight"),C,R+(inject?4:0));
     auto u=w.mat(p+"_up.weight",R,C);
-    return hc_mix(x,w.small(p+"_norm.weight",{C}),{d.type,d.data,d.bytes,d.in,d.out},
-        {u.type,u.data,u.bytes,u.in,u.out},eps,inject);
+    const auto gamma=w.small(p+"_norm.weight",{C});
+    const HcMatrix hd{d.type,d.data,d.bytes,d.in,d.out},hu{u.type,u.data,u.bytes,u.in,u.out};
+#ifdef STRATA_Q4_LLAMA_HC_GRAPH
+    return hc_mix_graph(x,gamma,hd,hu,eps,inject);
+#else
+    return hc_mix(x,gamma,hd,hu,eps,inject);
+#endif
+}
+static Vec combine(const Vec& x,const Vec& out,const HcMix& m) {
+#ifdef STRATA_Q4_LLAMA_HC_GRAPH
+    return hc_combine_graph(x,out,m);
+#else
+    return hc_combine(x,out,m);
+#endif
 }
 struct Forward {
     const Resident& w; const GgufFile& g;
@@ -179,7 +197,7 @@ struct Forward {
                 out=proj("attn_output.weight",Q::H*Q::D,N,r.gated);
                 dump.put(pos,"attn_output"+suffix,out);
             }
-            x=hc_combine(x,out,att);
+            x=combine(x,out,att);
             auto f=mix(w,p+"hc_ffn",x,eps,true);
             dump.put(pos,"hc_mixed"+suffix,f.mixed);
             MoeExpert shared{w.mat(p+"ffn_gate_shexp.weight",N,F),w.mat(p+"ffn_up_shexp.weight",N,F),
@@ -191,7 +209,7 @@ struct Forward {
             dump.put(pos,"ffn_moe_probs"+suffix,m.route.probs);
             dump.put(pos,"ffn_moe_topk"+suffix,Vec(m.route.ids.begin(),m.route.ids.end()));
             dump.put(pos,"ffn_out"+suffix,m.output);
-            x=hc_combine(x,m.output,f);
+            x=combine(x,m.output,f);
             dump.put(pos,"l_last"+suffix,x);
             double ss=0;for(float v:x){if(!std::isfinite(v))throw std::runtime_error("nonfinite residual "+p);ss+=double(v)*v;}
             if(trace)std::cout<<"LAYER "<<i<<" rms="<<std::sqrt(ss/x.size())<<std::endl;
@@ -232,6 +250,11 @@ int main(int argc,char** argv) {
         std::cout<<"PROJECTION_MODE=GGML_CPU_DOT_DIAGNOSTIC"<<std::endl;
 #else
         std::cout<<"PROJECTION_MODE=NATIVE_F32"<<std::endl;
+#endif
+#ifdef STRATA_Q4_LLAMA_HC_GRAPH
+        std::cout<<"HC_MODE=GGML_GRAPH_DIAGNOSTIC"<<std::endl;
+#else
+        std::cout<<"HC_MODE=NATIVE_SCALAR"<<std::endl;
 #endif
         Q4Trace dump(argv[2]);
         Resident r(g);Forward f(r,g);
