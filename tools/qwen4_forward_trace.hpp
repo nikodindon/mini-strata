@@ -26,7 +26,7 @@ public:
         for(const char* base:{"hc_mixed-","ple_gate-","ple_gated_value-","ple_conv_out-",
             "linear_attn_qkvz-","beta_alpha-","conv_output_raw-","final_output-",
             "linear_attn_out-","Qcur-","attn_pregate-","attn_gated-","attn_output-",
-            "ffn_out-","l_last-"}){
+            "ffn_out-","ffn_moe_probs-","ffn_moe_topk-","ffn_moe_argsort-","l_last-"}){
             if(n.rfind(base,0)==0)return true;
         }
         return false;
@@ -43,4 +43,5 @@ public:
     }
     void finish(){if(enabled()){out_.close();if(!out_)throw std::runtime_error("trace close failed");}}
 };
+
 
