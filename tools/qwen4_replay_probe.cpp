@@ -69,9 +69,80 @@ static void compare(const char* n,const Vec& a,const Vec& b) {
     }
     std::cout<<"  "<<n<<" exact="<<exact<<"/"<<a.size()<<" max_abs="<<m<<" nrmse="<<std::sqrt(ss/std::max(sb,1e-30))<<'\n';
 }
+// Inspect the exact integer payload produced by the same packer used in the
+// diagnostic dot path. Scale bytes and integer codes are reported separately.
+// Q8_K also has block sums, which are derived from the integer codes.
+#ifdef STRATA_Q4_LLAMA_DOT
+static void packing(const char* label,const DenseProjection& m,const Vec& a,const Vec& b) {
+    if(a.size()!=m.in||b.size()!=m.in)throw std::runtime_error("packing input shape");
+    const auto* tr=ggml_get_type_traits_cpu(static_cast<ggml_type>(m.type));
+    if(!tr)throw std::runtime_error("missing weight traits");
+    auto at=tr->vec_dot_type;
+    size_t width=0,scale=0,block=0;
+    if(at==GGML_TYPE_Q8_0){width=32;scale=2;block=34;}
+    else if(at==GGML_TYPE_Q8_K){width=256;scale=4;block=292;}
+    else {std::cout<<"  PACK "<<label<<" activation_type="<<at<<" (not Q8)\n";return;}
+    if(m.in%width||ggml_blck_size(at)!=int64_t(width)||ggml_row_size(at,m.in)!=block*m.in/width)
+        throw std::runtime_error("unexpected Q8 packing layout");
+    auto* pack=ggml_get_type_traits_cpu(at);
+    if(!pack||!pack->from_float)throw std::runtime_error("missing packer");
+    size_t n=m.in/width, bytes=n*block;
+    std::vector<uint64_t> aa((bytes+7)/8),bb((bytes+7)/8);
+    pack->from_float(a.data(),aa.data(),m.in);pack->from_float(b.data(),bb.data(),m.in);
+    auto* x=reinterpret_cast<const uint8_t*>(aa.data());auto* y=reinterpret_cast<const uint8_t*>(bb.data());
+    size_t scale_diff=0,code_diff=0,changed_blocks=0,max_code_delta=0;
+    for(size_t j=0;j<n;++j) {
+        size_t off=j*block;bool changed=false;
+        scale_diff+=std::memcmp(x+off,y+off,scale)!=0;
+        for(size_t k=0;k<width;++k) {
+            int u=x[off+scale+k],v=y[off+scale+k];
+            if(u>=128)u-=256;
+            if(v>=128)v-=256;
+            if(u!=v){++code_diff;changed=true;max_code_delta=std::max(max_code_delta,size_t(std::abs(u-v)));}
+        }
+        changed_blocks+=changed;
+    }
+    std::cout<<"  PACK "<<label<<" weight_type="<<m.type<<" activation_type="<<at
+             <<" codes_changed="<<code_diff<<"/"<<m.in<<" code_blocks="<<changed_blocks<<"/"<<n
+             <<" scales_changed="<<scale_diff<<"/"<<n<<" max_code_delta="<<max_code_delta<<'\n';
+}
+static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& native) {
+    if(ref.steps()!=native.steps())throw std::runtime_error("trace step count mismatch");
+    for(uint32_t pos=0;pos<ref.steps();++pos)for(size_t layer:{0u,1u,2u,4u,5u,6u,8u,9u,10u}) {
+        const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
+        std::cout<<"BOUNDARY STEP "<<pos<<" LAYER "<<layer<<'\n';
+        auto run=[&](const char* label,const DenseProjection& m,const std::string& input,size_t occurrence,size_t copies,
+                     const std::string& output) {
+            const auto& a=native.get(pos,input+suffix,m.in,occurrence,copies);
+            const auto& b=ref.get(pos,input+suffix,m.in,occurrence,copies);
+            compare(label,a,b);packing(label,m,a,b);
+            if(!output.empty()) {
+                auto ap=m.project(a,1),bp=m.project(b,1);
+                compare("dot native vs ref input",ap,bp);
+                compare("replayed native vs native trace",ap,native.get(pos,output+suffix,m.out));
+                compare("replayed ref vs ref trace",bp,ref.get(pos,output+suffix,m.out));
+            }
+        };
+        run("attn hc -> qkvz",matrix(g,p+"attn_qkv_gate.weight",N,W::C+W::V),"hc_mixed",0,2,"linear_attn_qkvz");
+        run("attn hc -> beta_alpha",matrix(g,p+"ssm_beta_alpha.weight",N,2*W::HV),"hc_mixed",0,2,"beta_alpha");
+        run("gdn gated -> ssm_out",matrix(g,p+"ssm_out.weight",W::V,N),"final_output",0,1,"linear_attn_out");
+        run("ffn hc -> router",matrix(g,p+"ffn_gate_inp.weight",N,E),"hc_mixed",1,2,"");
+        run("ffn hc -> shared gate",matrix(g,p+"ffn_gate_shexp.weight",N,F),"hc_mixed",1,2,"");
+        // Pick the first reference expert only to inspect the activation type
+        // used by its bank; all experts of the bank have the same weight type.
+        const auto it=ref.records.find({pos,"ffn_moe_topk"+suffix});
+        const Vec& ids=it!=ref.records.end()?ref.get(pos,"ffn_moe_topk"+suffix,8):ref.get(pos,"ffn_moe_argsort"+suffix,E);
+        if(ids[0]<0||ids[0]>=E||std::floor(ids[0])!=ids[0])throw std::runtime_error("bad expert ID");
+        size_t e=size_t(ids[0]);
+        run("ffn hc -> routed gate",expert(g,p+"ffn_gate_exps.weight",N,F,e),"hc_mixed",1,2,"");
+        run("ffn hc -> routed up",expert(g,p+"ffn_up_exps.weight",N,F,e),"hc_mixed",1,2,"");
+    }
+    std::cout<<"BOUNDARY COMPLETE (diagnostic, no parity threshold)\n";
+}
+#endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace");
+        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
@@ -82,6 +153,13 @@ int main(int argc,char** argv) {
         if(!arch||arch->s!="qwen4exp"||opt(g,"qwen4exp.embedding_length")!=N||
            opt(g,"qwen4exp.expert_count")!=E||opt(g,"qwen4exp.expert_used_count")!=8)
             throw std::runtime_error("wrong model contract");
+        if(argc==4) {
+#ifdef STRATA_Q4_LLAMA_DOT
+            boundary_probe(g,t,Trace(argv[3]));return 0;
+#else
+            throw std::runtime_error("boundary mode requires STRATA_Q4_LLAMA_DOT");
+#endif
+        }
         for(size_t layer:{0u,2u,6u}) {
             const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
             W w;w.eps=opt(g,"qwen4exp.attention.layer_norm_rms_epsilon");
