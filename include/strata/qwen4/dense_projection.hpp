@@ -10,6 +10,8 @@ inline size_t dense_row_bytes(uint32_t type,size_t width) {
     size_t block=0,bytes=0;
     switch(type) {
         case 0: block=1;bytes=4;break;
+        case 1: case 30: block=1;bytes=2;break;
+        case 20: block=32;bytes=18;break;
         case 8: block=32;bytes=34;break;
         case 12: block=256;bytes=144;break;
         case 13: block=256;bytes=176;break;
@@ -25,7 +27,18 @@ inline void decode_dense_row(uint32_t type,const uint8_t* src,size_t bytes,
     if(!src || !dst || bytes!=dense_row_bytes(type,width))
         throw std::invalid_argument("invalid dense row");
     if(type==0) {std::memcpy(dst,src,bytes);return;}
-    if(type==8) {decode_embedding_row(type,src,bytes,dst,width);return;}
+    if(type==8 || type==20) {decode_embedding_row(type,src,bytes,dst,width);return;}
+    if(type==1 || type==30) {
+        for(size_t j=0;j<width;++j) {
+            if(type==1) dst[j]=embedding_fp16(src+2*j);
+            else {
+                const uint32_t bits=(uint32_t(src[2*j])|uint32_t(src[2*j+1])<<8)<<16;
+                std::memcpy(dst+j,&bits,sizeof(bits));
+            }
+            if(!std::isfinite(dst[j])) throw std::runtime_error("nonfinite dense weight");
+        }
+        return;
+    }
     const size_t block= dense_row_bytes(type,256);
     for(size_t b=0;b<width/256;++b,src+=block,dst+=256) {
         if(type==14) {
