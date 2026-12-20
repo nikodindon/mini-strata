@@ -27,13 +27,18 @@ struct OracleTrace {
             std::string name=ggml_get_name(t);
             // Global callback names have no layer suffix in the reference.
             if(name.size()>3 && name.compare(name.size()-3,3,"--1")==0)name.resize(name.size()-3);
-            if(!Q4Trace::selected(name)||t->type!=GGML_TYPE_F32)return false;
+            const bool ids=name.rfind("ffn_moe_topk-",0)==0||name.rfind("ffn_moe_argsort-",0)==0;
+            if(!Q4Trace::selected(name)||(ids?t->type!=GGML_TYPE_I32:t->type!=GGML_TYPE_F32))return false;
             if(ask)return ggml_is_contiguous(t);
             if(!ggml_is_contiguous(t))return true;
             const auto count=ggml_nelements(t);
             if(count<=0||count>1000000)throw std::runtime_error("invalid trace tensor size");
             std::vector<float> v(size_t(count),0.f);
-            ggml_backend_tensor_get(t,v.data(),0,v.size()*sizeof(float));
+            if(ids){
+                std::vector<int32_t> raw(v.size());
+                ggml_backend_tensor_get(t,raw.data(),0,raw.size()*sizeof(int32_t));
+                for(size_t j=0;j<v.size();++j)v[j]=float(raw[j]);
+            }else ggml_backend_tensor_get(t,v.data(),0,v.size()*sizeof(float));
             self.dump.put(self.pos,name,v);
             return true;
         }catch(const std::exception& e){self.failed=true;std::cerr<<"trace: "<<e.what()<<'\n';return false;}
@@ -91,4 +96,5 @@ int main(int argc,char** argv) {
         std::cout<<"QWEN4 LLAMA CPU LOGITS: COMPLETE"<<std::endl;
     } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
+
 
