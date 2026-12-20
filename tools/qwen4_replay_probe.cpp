@@ -3,6 +3,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/gated_delta.hpp"
 #include "strata/qwen4/moe.hpp"
+#include "strata/qwen4/hc_graph.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -106,6 +107,41 @@ static void packing(const char* label,const DenseProjection& m,const Vec& a,cons
              <<" codes_changed="<<code_diff<<"/"<<m.in<<" code_blocks="<<changed_blocks<<"/"<<n
              <<" scales_changed="<<scale_diff<<"/"<<n<<" max_code_delta="<<max_code_delta<<'\n';
 }
+static void hc_probe(const GgufFile& g,const Trace& ref) {
+    const float eps=opt(g,"qwen4exp.attention.layer_norm_rms_epsilon");
+    auto mix=[&](const std::string& p,const Vec& x,bool inject,bool graph){
+        auto d=matrix(g,p+(inject?"_down_inject.weight":"_down.weight"),4*N,256+(inject?4:0));
+        auto u=matrix(g,p+"_up.weight",256,4*N);
+        HcMatrix hd{d.type,d.data,d.bytes,d.in,d.out},hu{u.type,u.data,u.bytes,u.in,u.out};
+        auto gamma=small(g,p+"_norm.weight",{4*N});
+        return graph?hc_mix_graph(x,gamma,hd,hu,eps,inject):hc_mix(x,gamma,hd,hu,eps,inject);
+    };
+    for(uint32_t pos=0;pos<ref.steps();++pos)for(size_t layer:{0u,8u,9u,10u}) {
+        const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
+        std::cout<<"HC STEP "<<pos<<" LAYER "<<layer<<'\n';
+        const auto& x=layer?ref.get(pos,"l_last-"+std::to_string(layer-1),4*N):ref.get(pos,"hc_init",4*N);
+        const auto& a=ref.get(pos,"hc_mixed"+suffix,N,0,2);
+        const auto& b=ref.get(pos,"hc_mixed"+suffix,N,1,2);
+        const auto& ao=ref.get(pos,"linear_attn_out"+suffix,N);
+        const auto& fo=ref.get(pos,"ffn_out"+suffix,N);
+        const auto& end=ref.get(pos,"l_last"+suffix,4*N);
+        auto sa=mix(p+"hc_attn",x,true,false),ga=mix(p+"hc_attn",x,true,true);
+        compare("scalar attention mix",sa.mixed,a);compare("graph attention mix",ga.mixed,a);
+        auto sx=hc_combine(x,ao,sa),gx=hc_combine_graph(x,ao,ga);
+        auto sf=mix(p+"hc_ffn",sx,true,false),gf=mix(p+"hc_ffn",gx,true,true);
+        compare("scalar ffn mix",sf.mixed,b);compare("graph ffn mix",gf.mixed,b);
+        compare("scalar residual",hc_combine(sx,fo,sf),end);
+        compare("graph residual",hc_combine_graph(gx,fo,gf),end);
+    }
+    for(uint32_t pos=0;pos<ref.steps();++pos){
+        std::cout<<"HC OUTPUT STEP "<<pos<<'\n';
+        const auto& x=ref.get(pos,"l_last-39",4*N);
+        const auto& y=ref.get(pos,"result_norm",N);
+        compare("scalar output mix",mix("output_hc",x,false,false).mixed,y);
+        compare("graph output mix",mix("output_hc",x,false,true).mixed,y);
+    }
+    std::cout<<"HC GRAPH REPLAY COMPLETE (diagnostic, no parity threshold)\n";
+}
 static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& native) {
     if(ref.steps()!=native.steps())throw std::runtime_error("trace step count mismatch");
     for(uint32_t pos=0;pos<ref.steps();++pos)for(size_t layer:{0u,1u,2u,4u,5u,6u,8u,9u,10u}) {
@@ -142,7 +178,7 @@ static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& nativ
 #endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace]");
+        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
@@ -155,7 +191,9 @@ int main(int argc,char** argv) {
             throw std::runtime_error("wrong model contract");
         if(argc==4) {
 #ifdef STRATA_Q4_LLAMA_DOT
-            boundary_probe(g,t,Trace(argv[3]));return 0;
+            if(std::string(argv[3])=="--hc-graph")hc_probe(g,t);
+            else boundary_probe(g,t,Trace(argv[3]));
+            return 0;
 #else
             throw std::runtime_error("boundary mode requires STRATA_Q4_LLAMA_DOT");
 #endif
