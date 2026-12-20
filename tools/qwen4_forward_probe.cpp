@@ -20,6 +20,17 @@
 #include "strata/qwen4/ple_forward.hpp"
 #include "strata/qwen4/qsa.hpp"
 #include "strata/qwen4/moe.hpp"
+#if defined(STRATA_Q4_LLAMA_MOE_GRAPH) || defined(STRATA_Q4_LLAMA_QSA_GRAPH)
+#ifndef STRATA_Q4_LLAMA_DOT
+#error "MoE/QSA graphs require STRATA_Q4_LLAMA_DOT"
+#endif
+#endif
+#ifdef STRATA_Q4_LLAMA_MOE_GRAPH
+#include "strata/qwen4/moe_graph.hpp"
+#endif
+#ifdef STRATA_Q4_LLAMA_QSA_GRAPH
+#include "strata/qwen4/qsa_graph.hpp"
+#endif
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -137,13 +148,18 @@ using ForwardPleState=PleGraphState;
 using ForwardGdnState=GdnState;
 using ForwardPleState=PleState;
 #endif
+#ifdef STRATA_Q4_LLAMA_QSA_GRAPH
+using ForwardQsaState=QsaGraphState;
+#else
+using ForwardQsaState=QsaState;
+#endif
 struct Forward {
     const Resident& w; const GgufFile& g;
     float eps,scale,renorm;
     PleHashConfig cfg;PleHash hash;
     ForwardPleState ple;
     std::array<std::unique_ptr<ForwardGdnState>,L> gdn;
-    std::array<QsaState,L> qsa;
+    std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
     size_t pos=0;
     Forward(const Resident& weights,const GgufFile& model):w(weights),g(model),
@@ -217,7 +233,11 @@ struct Forward {
                 w.mat(p+"ffn_down_shexp.weight",F,N)};
             auto lookup=[&](size_t e){return MoeExpert{w.expert(p+"ffn_gate_exps.weight",N,F,e),
                 w.expert(p+"ffn_up_exps.weight",N,F,e),w.expert(p+"ffn_down_exps.weight",F,N,e)};};
+#ifdef STRATA_Q4_LLAMA_MOE_GRAPH
+            auto m=moe_forward_graph(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
+#else
             auto m=moe_forward(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
+#endif
                 shared,lookup,f.mixed,8,scale,renorm,opt(g,"qwen4exp.swiglu_clamp_exp",i),opt(g,"qwen4exp.swiglu_clamp_shexp",i));
             dump.put(pos,"ffn_moe_probs"+suffix,m.route.probs);
             dump.put(pos,"ffn_moe_topk"+suffix,Vec(m.route.ids.begin(),m.route.ids.end()));
@@ -273,6 +293,16 @@ int main(int argc,char** argv) {
         std::cout<<"STATE_MODE=GGML_GRAPH_DIAGNOSTIC"<<std::endl;
 #else
         std::cout<<"STATE_MODE=NATIVE_SCALAR"<<std::endl;
+#endif
+#ifdef STRATA_Q4_LLAMA_MOE_GRAPH
+        std::cout<<"MOE_MODE=GGML_GRAPH_DIAGNOSTIC"<<std::endl;
+#else
+        std::cout<<"MOE_MODE=NATIVE_SCALAR"<<std::endl;
+#endif
+#ifdef STRATA_Q4_LLAMA_QSA_GRAPH
+        std::cout<<"QSA_MODE=GGML_GRAPH_SHORT_DENSE_DIAGNOSTIC"<<std::endl;
+#else
+        std::cout<<"QSA_MODE=NATIVE_SCALAR"<<std::endl;
 #endif
         Q4Trace dump(argv[2]);
         Resident r(g);Forward f(r,g);
