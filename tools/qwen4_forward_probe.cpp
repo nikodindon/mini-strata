@@ -10,6 +10,12 @@
 #include "strata/qwen4/hc_graph.hpp"
 #endif
 #include "strata/qwen4/gated_delta.hpp"
+#ifdef STRATA_Q4_LLAMA_STATE_GRAPH
+#ifndef STRATA_Q4_LLAMA_DOT
+#error "state graph requires GGML CPU dot diagnostic"
+#endif
+#include "strata/qwen4/state_graph.hpp"
+#endif
 #include "strata/qwen4/ple_hash.hpp"
 #include "strata/qwen4/ple_forward.hpp"
 #include "strata/qwen4/qsa.hpp"
@@ -124,12 +130,19 @@ static Vec combine(const Vec& x,const Vec& out,const HcMix& m) {
     return hc_combine(x,out,m);
 #endif
 }
+#ifdef STRATA_Q4_LLAMA_STATE_GRAPH
+using ForwardGdnState=GdnGraphState;
+using ForwardPleState=PleGraphState;
+#else
+using ForwardGdnState=GdnState;
+using ForwardPleState=PleState;
+#endif
 struct Forward {
     const Resident& w; const GgufFile& g;
     float eps,scale,renorm;
     PleHashConfig cfg;PleHash hash;
-    PleState ple;
-    std::array<std::unique_ptr<GdnState>,L> gdn;
+    ForwardPleState ple;
+    std::array<std::unique_ptr<ForwardGdnState>,L> gdn;
     std::array<QsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
     size_t pos=0;
@@ -137,7 +150,7 @@ struct Forward {
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
         cfg(hash_config(g)),hash(cfg) {
-        for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<GdnState>();
+        for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<ForwardGdnState>();
     }
     Vec step(int32_t id,bool trace,Q4Trace& dump) {
         if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
@@ -256,6 +269,11 @@ int main(int argc,char** argv) {
 #else
         std::cout<<"HC_MODE=NATIVE_SCALAR"<<std::endl;
 #endif
+#ifdef STRATA_Q4_LLAMA_STATE_GRAPH
+        std::cout<<"STATE_MODE=GGML_GRAPH_DIAGNOSTIC"<<std::endl;
+#else
+        std::cout<<"STATE_MODE=NATIVE_SCALAR"<<std::endl;
+#endif
         Q4Trace dump(argv[2]);
         Resident r(g);Forward f(r,g);
         std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
@@ -274,5 +292,3 @@ int main(int argc,char** argv) {
         std::cout<<"QWEN4 NATIVE CPU FORWARD: COMPLETE (parity not yet established)"<<std::endl;
     } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
-
-
