@@ -5,6 +5,8 @@
 #include "strata/qwen4/moe.hpp"
 #include "strata/qwen4/hc_graph.hpp"
 #include "strata/qwen4/state_graph.hpp"
+#include "strata/qwen4/moe_graph.hpp"
+#include "strata/qwen4/qsa.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -201,6 +203,83 @@ static void state_probe(const GgufFile& g,const Trace& t) {
     }
     std::cout<<"STATE GRAPH REPLAY COMPLETE (diagnostic, no parity threshold)\n";
 }
+// Reference inputs at every token; no accumulated cross-layer residual error.
+static void moe_qsa_probe(const GgufFile& g,const Trace& t) {
+    float scale=opt(g,"qwen4exp.expert_weights_scale"),eps=opt(g,"qwen4exp.expert_weights_norm_eps");
+    for(size_t layer:{0u,1u,2u,3u,4u,6u}) {
+        const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
+        auto router=matrix(g,p+"ffn_gate_inp.weight",N,E),sg=matrix(g,p+"ffn_gate_inp_shexp.weight",N,1);
+        MoeExpert shared{matrix(g,p+"ffn_gate_shexp.weight",N,F),matrix(g,p+"ffn_up_shexp.weight",N,F),matrix(g,p+"ffn_down_shexp.weight",F,N)};
+        auto lookup=[&](size_t id){return MoeExpert{expert(g,p+"ffn_gate_exps.weight",N,F,id),expert(g,p+"ffn_up_exps.weight",N,F,id),expert(g,p+"ffn_down_exps.weight",F,N,id)};};
+        float clamp=opt(g,"qwen4exp.swiglu_clamp_exp",layer),sc=opt(g,"qwen4exp.swiglu_clamp_shexp",layer);
+        for(uint32_t pos=0;pos<t.steps();++pos) {
+            std::cout<<"MOE GRAPH LAYER "<<layer<<" STEP "<<pos<<std::endl;
+            const auto& x=t.get(pos,"hc_mixed"+suffix,N,1,2);
+            const auto& p_ref=t.get(pos,"ffn_moe_probs"+suffix,E);
+            const auto& o_ref=t.get(pos,"ffn_out"+suffix,N);
+            auto it=t.records.find({pos,"ffn_moe_topk"+suffix});
+            const auto& ids=it!=t.records.end()?t.get(pos,"ffn_moe_topk"+suffix,8):t.get(pos,"ffn_moe_argsort"+suffix,E);
+            auto a=moe_forward(router,sg,shared,lookup,x,8,scale,eps,clamp,sc);
+            auto b=moe_forward_graph(router,sg,shared,lookup,x,8,scale,eps,clamp,sc);
+            compare("scalar router",a.route.probs,p_ref);compare("graph router",b.route.probs,p_ref);
+            size_t ordered=0;for(size_t j=0;j<8;++j)ordered+=float(b.route.ids[j])==ids[j];
+            std::cout<<"  graph ordered top8 "<<ordered<<"/8\n";
+            compare("scalar output",a.output,o_ref);compare("graph output",b.output,o_ref);
+        }
+    }
+    using Q=QsaWeights;
+    for(size_t layer:{3u,7u,11u}) {
+        const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
+        Q w;w.eps=opt(g,"qwen4exp.attention.layer_norm_rms_epsilon");w.base=opt(g,"qwen4exp.rope.freq_base");
+        if(float s=opt(g,"qwen4exp.attention.scale");s!=0)w.scale=s;
+        w.q_norm=small(g,p+"attn_q_norm.weight",{Q::D});w.k_norm=small(g,p+"attn_k_norm.weight",{Q::D});
+        w.iq_norm=small(g,p+"indexer.q_norm.weight",{Q::I});w.ik_norm=small(g,p+"indexer.k_norm.weight",{Q::I});
+        QsaState full,half;
+        auto proj=[&](const char* n,size_t o,const Vec& x){return matrix(g,p+n,N,o).project(x,1);};
+        auto out=matrix(g,p+"attn_output.weight",Q::H*Q::D,N);
+        for(uint32_t pos=0;pos<t.steps();++pos) {
+            std::cout<<"QSA REPLAY LAYER "<<layer<<" STEP "<<pos<<std::endl;
+            const auto& x=t.get(pos,"hc_mixed"+suffix,N,0,2);
+            auto q=proj("attn_q.weight",2*Q::H*Q::D,x),k=proj("attn_k.weight",Q::HK*Q::D,x);
+            auto v=proj("attn_v.weight",Q::HK*Q::D,x),iq=proj("indexer.q_proj.weight",Q::IH*Q::I,x);
+            auto ik=proj("indexer.k_proj.weight",Q::I,x);
+            Vec rounded=v;for(float& f:rounded)f=ggml_fp16_to_fp32(ggml_fp32_to_fp16(f));
+            full.append(w,k,v,ik);half.append(w,k,rounded,ik);
+            auto a=full.query(w,q,iq),b=half.query(w,q,iq);
+            const auto& rq=t.get(pos,"Qcur"+suffix,Q::H*Q::D);
+            const auto& rp=t.get(pos,"attn_pregate"+suffix,Q::H*Q::D);
+            const auto& rg=t.get(pos,"attn_gated"+suffix,Q::H*Q::D);
+            const auto& ro=t.get(pos,"attn_output"+suffix,N);
+            compare("Q norm rope",a.q,rq);
+            compare("F32 V pre",a.pregate,rp);compare("FP16-rounded V pre",b.pregate,rp);
+            compare("F32 V gated",a.gated,rg);compare("FP16-rounded V gated",b.gated,rg);
+            compare("F32 V projected",out.project(a.gated,1),ro);
+            compare("FP16-rounded V projected",out.project(b.gated,1),ro);
+            compare("projected reference gated",out.project(rg,1),ro);
+            if(pos==0) {
+                // With a single visible cell attention must return V repeated
+                // for each group of eight Q heads. Test the actual raw projection.
+                using namespace hc_graph_detail;
+                Context c;
+                auto m=matrix(g,p+"attn_v.weight",N,Q::HK*Q::D);
+                auto* y=moe_graph_detail::project(c,m,f32(c,x,N));compute(c,y);
+                auto gv=get(y);
+                Vec repeated,rounded_graph;
+                for(size_t h=0;h<Q::H;++h) {
+                    const size_t off=h/(Q::H/Q::HK)*Q::D;
+                    for(size_t j=0;j<Q::D;++j){
+                        float f=gv[off+j];repeated.push_back(f);
+                        rounded_graph.push_back(ggml_fp16_to_fp32(ggml_fp32_to_fp16(f)));
+                    }
+                }
+                compare("GGML V projection repeated",repeated,rp);
+                compare("GGML V projection repeated FP16",rounded_graph,rp);
+                compare("GGML V vs dot V",gv,v);
+            }
+        }
+    }
+    std::cout<<"MOE QSA REPLAY COMPLETE (diagnostic, no parity threshold)\n";
+}
 static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& native) {
     if(ref.steps()!=native.steps())throw std::runtime_error("trace step count mismatch");
     for(uint32_t pos=0;pos<ref.steps();++pos)for(size_t layer:{0u,1u,2u,4u,5u,6u,8u,9u,10u}) {
@@ -237,7 +316,7 @@ static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& nativ
 #endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph]");
+        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
@@ -252,6 +331,7 @@ int main(int argc,char** argv) {
 #ifdef STRATA_Q4_LLAMA_DOT
             if(std::string(argv[3])=="--hc-graph")hc_probe(g,t);
             else if(std::string(argv[3])=="--state-graph")state_probe(g,t);
+            else if(std::string(argv[3])=="--moe-qsa")moe_qsa_probe(g,t);
             else boundary_probe(g,t,Trace(argv[3]));
             return 0;
 #else
