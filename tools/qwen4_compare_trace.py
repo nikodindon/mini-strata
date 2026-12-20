@@ -61,12 +61,24 @@ def main():
     coverage = defaultdict(set)
     for (pos, name), records in native.items():
         others = ref.get((pos, name), [])
+        if not others and name.startswith("ffn_moe_topk-"):
+            # For the single-token, ungrouped router the first eight entries
+            # of the full sort are the selected experts. The top-k tensor
+            # itself can be a view skipped by the backend callback.
+            argsort = ref.get((pos, name.replace("topk", "argsort")), [])
+            if len(argsort) == 1 and len(records) == 1 and len(argsort[0]) >= len(records[0]):
+                others = [argsort[0][:len(records[0])]]
         if len(records) != len(others):
             print(f"SKIP step={pos} {name} occurrences native={len(records)} ref={len(others)}")
             continue
         for occurrence, (a, b) in enumerate(zip(records, others)):
             if len(a) != len(b):
                 print(f"SKIP step={pos} {name}[{occurrence}] n={len(a)} ref={len(b)}")
+                continue
+            if name.startswith("ffn_moe_topk-"):
+                ids_a, ids_b = list(map(int, a)), list(map(int, b))
+                overlap = len(set(ids_a) & set(ids_b))
+                print(f"ROUTE step={pos} {name} common={overlap}/{len(a)} ordered={ids_a == ids_b} native={ids_a} ref={ids_b}")
                 continue
             rmse, nrmse, cosine, max_abs = metrics(a, b)
             print(f"STEP {pos} {name}[{occurrence}] n={len(a)} max_abs={max_abs:.7g} "
@@ -87,3 +99,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
