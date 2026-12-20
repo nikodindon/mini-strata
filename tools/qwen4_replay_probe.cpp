@@ -7,6 +7,7 @@
 #include "strata/qwen4/state_graph.hpp"
 #include "strata/qwen4/moe_graph.hpp"
 #include "strata/qwen4/qsa.hpp"
+#include "strata/qwen4/qsa_graph.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -234,7 +235,7 @@ static void moe_qsa_probe(const GgufFile& g,const Trace& t) {
         if(float s=opt(g,"qwen4exp.attention.scale");s!=0)w.scale=s;
         w.q_norm=small(g,p+"attn_q_norm.weight",{Q::D});w.k_norm=small(g,p+"attn_k_norm.weight",{Q::D});
         w.iq_norm=small(g,p+"indexer.q_norm.weight",{Q::I});w.ik_norm=small(g,p+"indexer.k_norm.weight",{Q::I});
-        QsaState full,half;
+        QsaState full,half;QsaGraphState graph;
         auto proj=[&](const char* n,size_t o,const Vec& x){return matrix(g,p+n,N,o).project(x,1);};
         auto out=matrix(g,p+"attn_output.weight",Q::H*Q::D,N);
         for(uint32_t pos=0;pos<t.steps();++pos) {
@@ -244,13 +245,17 @@ static void moe_qsa_probe(const GgufFile& g,const Trace& t) {
             auto v=proj("attn_v.weight",Q::HK*Q::D,x),iq=proj("indexer.q_proj.weight",Q::IH*Q::I,x);
             auto ik=proj("indexer.k_proj.weight",Q::I,x);
             Vec rounded=v;for(float& f:rounded)f=ggml_fp16_to_fp32(ggml_fp32_to_fp16(f));
-            full.append(w,k,v,ik);half.append(w,k,rounded,ik);
-            auto a=full.query(w,q,iq),b=half.query(w,q,iq);
+            full.append(w,k,v,ik);half.append(w,k,rounded,ik);graph.append(w,k,v,ik);
+            auto a=full.query(w,q,iq),b=half.query(w,q,iq),gr=graph.query(w,q,iq);
             const auto& rq=t.get(pos,"Qcur"+suffix,Q::H*Q::D);
             const auto& rp=t.get(pos,"attn_pregate"+suffix,Q::H*Q::D);
             const auto& rg=t.get(pos,"attn_gated"+suffix,Q::H*Q::D);
             const auto& ro=t.get(pos,"attn_output"+suffix,N);
             compare("Q norm rope",a.q,rq);
+            compare("graph Q norm rope",gr.q,rq);
+            compare("graph pre",gr.pregate,rp);
+            compare("graph gated",gr.gated,rg);
+            compare("graph projected",out.project(gr.gated,1),ro);
             compare("F32 V pre",a.pregate,rp);compare("FP16-rounded V pre",b.pregate,rp);
             compare("F32 V gated",a.gated,rg);compare("FP16-rounded V gated",b.gated,rg);
             compare("F32 V projected",out.project(a.gated,1),ro);
