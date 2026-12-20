@@ -13,6 +13,7 @@
 #include <iostream>
 #include <cerrno>
 #include <memory>
+#include "qwen4_forward_trace.hpp"
 
 using namespace strata;
 using namespace strata::qwen4;
@@ -120,13 +121,14 @@ struct Forward {
         cfg(hash_config(g)),hash(cfg) {
         for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<GdnState>();
     }
-    Vec step(int32_t id,bool trace) {
+    Vec step(int32_t id,bool trace,Q4Trace& dump) {
         if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
         auto& t=w.get("token_embd.weight",{N,V});
         if(t.info.type!=8)throw std::runtime_error("unexpected embedding");
         Vec emb(N);size_t stride=N/32*34;
         decode_embedding_row(8,t.data.get()+size_t(id)*stride,stride,emb.data(),N);
         Vec x=hc_init(emb);
+        dump.put(pos,"hc_init",x);
         for(size_t i=0;i<L;++i) {
             std::string p="blk."+std::to_string(i)+".";
             auto proj=[&](const char* name,size_t in,size_t out,const Vec& a){return w.mat(p+name,in,out).project(a,1);};
@@ -137,18 +139,31 @@ struct Forward {
                 if(table.info.type!=20||table.bytes!=size_t(cfg.physical_rows)*72)throw std::runtime_error("unexpected PLE storage");
                 auto raw=gather_ple(hash.rows(id,prev1,prev2),cfg.logical_rows,[&](uint32_t r,uint8_t* dst,size_t n){std::memcpy(dst,table.data.get()+size_t(r)*72,n);});
                 Vec e(raw.begin(),raw.end());
+                dump.put(pos,"ple_embd",e);
                 a.norm_key=small("ple_norm_key.weight",{C});a.norm_query=small("ple_norm_query.weight",{C});
                 a.norm_conv=small("ple_norm_conv.weight",{C});a.conv=small("ple_conv1d.weight",{P::K,C});
-                x=ple.step(a,proj("ple_key.weight",N,C,e),proj("ple_value.weight",N,N,e),x).output;
+                auto pr=ple.step(a,proj("ple_key.weight",N,C,e),proj("ple_value.weight",N,N,e),x);
+                dump.put(pos,"ple_gate-1",pr.gate);
+                dump.put(pos,"ple_gated_value-1",pr.gated);
+                dump.put(pos,"ple_conv_out-1",pr.conv);
+                x=std::move(pr.output);
             }
             auto att=mix(w,p+"hc_attn",x,eps,true);Vec out;
+            const std::string suffix="-"+std::to_string(i);
+            dump.put(pos,"hc_mixed"+suffix,att.mixed);
             if(gdn[i]) {
                 using G=GdnWeights;G a;a.eps=eps;
                 a.conv=small("ssm_conv1d.weight",{G::K,G::C});a.dt=small("ssm_dt.bias",{G::HV});
                 a.a=small("ssm_a",{G::HV});a.norm=small("ssm_norm.weight",{G::D});
-                auto r=gdn[i]->step(a,proj("attn_qkv_gate.weight",N,G::C+G::V,att.mixed),
-                                     proj("ssm_beta_alpha.weight",N,2*G::HV,att.mixed));
+                auto qkvz=proj("attn_qkv_gate.weight",N,G::C+G::V,att.mixed);
+                auto ba=proj("ssm_beta_alpha.weight",N,2*G::HV,att.mixed);
+                dump.put(pos,"linear_attn_qkvz"+suffix,qkvz);
+                dump.put(pos,"beta_alpha"+suffix,ba);
+                auto r=gdn[i]->step(a,qkvz,ba);
+                dump.put(pos,"conv_output_raw"+suffix,r.conv);
+                dump.put(pos,"final_output"+suffix,r.gated);
                 out=proj("ssm_out.weight",G::V,N,r.gated);
+                dump.put(pos,"linear_attn_out"+suffix,out);
             } else {
                 using Q=QsaWeights;Q a;a.eps=eps;a.base=float(meta(g,"qwen4exp.rope.freq_base").f);
                 if(float s=opt(g,"qwen4exp.attention.scale");s!=0)a.scale=s;
@@ -158,21 +173,29 @@ struct Forward {
                     proj("attn_v.weight",N,Q::HK*Q::D,att.mixed),proj("indexer.k_proj.weight",N,Q::I,att.mixed));
                 auto r=qsa[i].query(a,proj("attn_q.weight",N,2*Q::H*Q::D,att.mixed),
                     proj("indexer.q_proj.weight",N,Q::IH*Q::I,att.mixed));
+                dump.put(pos,"Qcur"+suffix,r.q);
+                dump.put(pos,"attn_pregate"+suffix,r.pregate);
+                dump.put(pos,"attn_gated"+suffix,r.gated);
                 out=proj("attn_output.weight",Q::H*Q::D,N,r.gated);
+                dump.put(pos,"attn_output"+suffix,out);
             }
             x=hc_combine(x,out,att);
             auto f=mix(w,p+"hc_ffn",x,eps,true);
+            dump.put(pos,"hc_mixed"+suffix,f.mixed);
             MoeExpert shared{w.mat(p+"ffn_gate_shexp.weight",N,F),w.mat(p+"ffn_up_shexp.weight",N,F),
                 w.mat(p+"ffn_down_shexp.weight",F,N)};
             auto lookup=[&](size_t e){return MoeExpert{w.expert(p+"ffn_gate_exps.weight",N,F,e),
                 w.expert(p+"ffn_up_exps.weight",N,F,e),w.expert(p+"ffn_down_exps.weight",F,N,e)};};
             auto m=moe_forward(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
                 shared,lookup,f.mixed,8,scale,renorm,opt(g,"qwen4exp.swiglu_clamp_exp",i),opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+            dump.put(pos,"ffn_out"+suffix,m.output);
             x=hc_combine(x,m.output,f);
+            dump.put(pos,"l_last"+suffix,x);
             double ss=0;for(float v:x){if(!std::isfinite(v))throw std::runtime_error("nonfinite residual "+p);ss+=double(v)*v;}
             if(trace)std::cout<<"LAYER "<<i<<" rms="<<std::sqrt(ss/x.size())<<std::endl;
         }
         auto f=mix(w,"output_hc",x,eps,false);
+        dump.put(pos,"result_norm",f.mixed);
         auto logits=w.mat(g.find("output.weight")?"output.weight":"token_embd.weight",N,V).project(f.mixed,1);
         prev2=prev1;prev1=id;++pos;return logits;
     }
@@ -202,19 +225,22 @@ int main(int argc,char** argv) {
         }
         const auto& ple_layers=meta(g,"qwen4exp.ple.layers");
         if(ple_layers.items.size()!=1||ple_layers.items[0].u!=1)throw std::runtime_error("unexpected PLE layer");
+        Q4Trace dump(argv[2]);
         Resident r(g);Forward f(r,g);
         std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
         if(!out)throw std::runtime_error("cannot open logits file");
         for(size_t i=0;i<ids.size();++i) {
             auto start=std::chrono::steady_clock::now();
-            auto logits=f.step(ids[i],i==0);
+            auto logits=f.step(ids[i],i==0,dump);
             out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
             if(!out)throw std::runtime_error("cannot write logits");
             size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
             std::cout<<"TOKEN pos="<<i<<" id="<<ids[i]<<" argmax="<<best<<" logit="<<logits[best]
               <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
         }
+        dump.finish();
         out.close();if(!out)throw std::runtime_error("logits close failed");
         std::cout<<"QWEN4 NATIVE CPU FORWARD: COMPLETE (parity not yet established)"<<std::endl;
     } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
+
