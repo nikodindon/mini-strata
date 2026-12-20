@@ -4,6 +4,7 @@
 #include "strata/qwen4/gated_delta.hpp"
 #include "strata/qwen4/moe.hpp"
 #include "strata/qwen4/hc_graph.hpp"
+#include "strata/qwen4/state_graph.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -142,6 +143,64 @@ static void hc_probe(const GgufFile& g,const Trace& ref) {
     }
     std::cout<<"HC GRAPH REPLAY COMPLETE (diagnostic, no parity threshold)\n";
 }
+// Teacher-forced states: same reference inputs at each step, separate
+// recurrent histories. Compare both intermediate and next projection errors.
+static void state_probe(const GgufFile& g,const Trace& t) {
+    const float eps=opt(g,"qwen4exp.attention.layer_norm_rms_epsilon");
+    for(size_t layer:{0u,1u,2u,4u,6u}) {
+        const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
+        W w;w.eps=eps;
+        w.conv=small(g,p+"ssm_conv1d.weight",{W::K,W::C});
+        w.dt=small(g,p+"ssm_dt.bias",{W::HV});
+        w.a=small(g,p+"ssm_a",{W::HV});
+        w.norm=small(g,p+"ssm_norm.weight",{W::D});
+        auto out=matrix(g,p+"ssm_out.weight",W::V,N);
+        GdnState scalar;GdnGraphState graph;
+        for(uint32_t pos=0;pos<t.steps();++pos) {
+            std::cout<<"GDN STATE LAYER "<<layer<<" STEP "<<pos<<std::endl;
+            const auto& q=t.get(pos,"linear_attn_qkvz"+suffix,W::C+W::V);
+            const auto& b=t.get(pos,"beta_alpha"+suffix,2*W::HV);
+            auto s=scalar.step(w,q,b),r=graph.step(w,q,b);
+            const auto& c=t.get(pos,"conv_output_raw"+suffix,W::C);
+            const auto& gated=t.get(pos,"final_output"+suffix,W::V);
+            const auto& projected=t.get(pos,"linear_attn_out"+suffix,N);
+            compare("scalar conv",s.conv,c);compare("graph conv",r.conv,c);
+            compare("scalar gated",s.gated,gated);compare("graph gated",r.gated,gated);
+            compare("scalar projected",out.project(s.gated,1),projected);
+            compare("graph projected",out.project(r.gated,1),projected);
+        }
+    }
+    using P=PleWeights;P w;w.eps=eps;
+    const std::string p="blk.1.";
+    w.norm_key=small(g,p+"ple_norm_key.weight",{P::C});
+    w.norm_query=small(g,p+"ple_norm_query.weight",{P::C});
+    w.norm_conv=small(g,p+"ple_norm_conv.weight",{P::C});
+    w.conv=small(g,p+"ple_conv1d.weight",{P::K,P::C});
+    auto key=matrix(g,p+"ple_key.weight",N,P::C);
+    auto value=matrix(g,p+"ple_value.weight",N,N);
+    auto d=matrix(g,p+"hc_attn_down_inject.weight",P::C,260);
+    auto u=matrix(g,p+"hc_attn_up.weight",256,P::C);
+    HcMatrix hd{d.type,d.data,d.bytes,d.in,d.out},hu{u.type,u.data,u.bytes,u.in,u.out};
+    auto gamma=small(g,p+"hc_attn_norm.weight",{P::C});
+    PleState scalar;PleGraphState graph;
+    for(uint32_t pos=0;pos<t.steps();++pos) {
+        std::cout<<"PLE STATE STEP "<<pos<<std::endl;
+        const auto& e=t.get(pos,"ple_embd",N);
+        const auto& h=t.get(pos,"l_last-0",P::C);
+        auto k=key.project(e,1),v=value.project(e,1);
+        auto s=scalar.step(w,k,v,h),r=graph.step(w,k,v,h);
+        const auto& gate=t.get(pos,"ple_gate-1",P::H);
+        const auto& gated=t.get(pos,"ple_gated_value-1",P::C);
+        const auto& conv=t.get(pos,"ple_conv_out-1",P::C);
+        const auto& mixed=t.get(pos,"hc_mixed-1",N,0,2);
+        compare("scalar gate",s.gate,gate);compare("graph gate",r.gate,gate);
+        compare("scalar gated",s.gated,gated);compare("graph gated",r.gated,gated);
+        compare("scalar conv",s.conv,conv);compare("graph conv",r.conv,conv);
+        compare("scalar PLE -> HC graph",hc_mix_graph(s.output,gamma,hd,hu,eps,true).mixed,mixed);
+        compare("graph PLE -> HC graph",hc_mix_graph(r.output,gamma,hd,hu,eps,true).mixed,mixed);
+    }
+    std::cout<<"STATE GRAPH REPLAY COMPLETE (diagnostic, no parity threshold)\n";
+}
 static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& native) {
     if(ref.steps()!=native.steps())throw std::runtime_error("trace step count mismatch");
     for(uint32_t pos=0;pos<ref.steps();++pos)for(size_t layer:{0u,1u,2u,4u,5u,6u,8u,9u,10u}) {
@@ -178,7 +237,7 @@ static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& nativ
 #endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph]");
+        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
@@ -192,6 +251,7 @@ int main(int argc,char** argv) {
         if(argc==4) {
 #ifdef STRATA_Q4_LLAMA_DOT
             if(std::string(argv[3])=="--hc-graph")hc_probe(g,t);
+            else if(std::string(argv[3])=="--state-graph")state_probe(g,t);
             else boundary_probe(g,t,Trace(argv[3]));
             return 0;
 #else
