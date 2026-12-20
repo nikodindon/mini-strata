@@ -2,6 +2,7 @@
 // Scalar CPU correctness path for F32 activations and GGUF weight rows.
 // No activation quantization, CUDA, or dependency on GGML's kernels.
 #include "embedding.hpp"
+#include "expert_quant.hpp"
 #include <cstring>
 #include <vector>
 
@@ -16,7 +17,11 @@ inline size_t dense_row_bytes(uint32_t type,size_t width) {
         case 12: block=256;bytes=144;break;
         case 13: block=256;bytes=176;break;
         case 14: block=256;bytes=210;break;
-        default: throw std::invalid_argument("unsupported dense weight type");
+        default:
+            bytes=expert_quant_block_bytes(type);
+            if(!bytes)throw std::invalid_argument("unsupported dense weight type");
+            block=type==2?32:256;
+            break;
     }
     if(!width || width%block || width/block>SIZE_MAX/bytes)
         throw std::invalid_argument("invalid dense row width");
@@ -37,6 +42,12 @@ inline void decode_dense_row(uint32_t type,const uint8_t* src,size_t bytes,
             }
             if(!std::isfinite(dst[j])) throw std::runtime_error("nonfinite dense weight");
         }
+        return;
+    }
+    if(size_t block=expert_quant_block_bytes(type)) {
+        const size_t values=type==2?32:256;
+        for(size_t i=0;i<width/values;++i)
+            decode_expert_quant_block(type,src+i*block,dst+i*values);
         return;
     }
     const size_t block= dense_row_bytes(type,256);
