@@ -188,6 +188,8 @@ struct Forward {
                 w.expert(p+"ffn_up_exps.weight",N,F,e),w.expert(p+"ffn_down_exps.weight",F,N,e)};};
             auto m=moe_forward(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
                 shared,lookup,f.mixed,8,scale,renorm,opt(g,"qwen4exp.swiglu_clamp_exp",i),opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+            dump.put(pos,"ffn_moe_probs"+suffix,m.route.probs);
+            dump.put(pos,"ffn_moe_topk"+suffix,Vec(m.route.ids.begin(),m.route.ids.end()));
             dump.put(pos,"ffn_out"+suffix,m.output);
             x=hc_combine(x,m.output,f);
             dump.put(pos,"l_last"+suffix,x);
@@ -225,6 +227,12 @@ int main(int argc,char** argv) {
         }
         const auto& ple_layers=meta(g,"qwen4exp.ple.layers");
         if(ple_layers.items.size()!=1||ple_layers.items[0].u!=1)throw std::runtime_error("unexpected PLE layer");
+        #ifdef STRATA_Q4_LLAMA_DOT
+        ggml_cpu_init();
+        std::cout<<"PROJECTION_MODE=GGML_CPU_DOT_DIAGNOSTIC"<<std::endl;
+#else
+        std::cout<<"PROJECTION_MODE=NATIVE_F32"<<std::endl;
+#endif
         Q4Trace dump(argv[2]);
         Resident r(g);Forward f(r,g);
         std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
@@ -243,4 +251,5 @@ int main(int argc,char** argv) {
         std::cout<<"QWEN4 NATIVE CPU FORWARD: COMPLETE (parity not yet established)"<<std::endl;
     } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
+
 
