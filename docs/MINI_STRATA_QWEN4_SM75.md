@@ -148,6 +148,28 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -I"$LLAMA/ggml/include" \\
 /tmp/q4-hc "$MODEL"
 ```
 
+### Real HC parity (2026-12-20)
+
+Reference desktop: all six mixers pass, with 154,664 scalar comparisons (including repeated injection views); no values outside tolerance. Largest absolute error 7.62939e-06; RMS normalization exact for the sampled inputs; largest mixed output error 9.53674e-07. This qualifies the sampled HC floating-point math only.
+
+### Gated DeltaNet: CPU recurrent core
+
+`include/strata/qwen4/gated_delta.hpp` implements a one-sequence, one-layer FP32 stateful baseline for audited Qwen4 35B: Q/K 16 heads, V 32 heads, width 128, causal convolution width 4 over 8192 QKV channels. The 4096 Z values bypass convolution. Q/K L2 norm uses sqrt(sum of squares + eps). Each V head uses Q/K head h modulo 16. The matrix is stored [head][value][key], decayed by exp(A * softplus(alpha + dt)), updated by beta-sigmoid-weighted prediction error, then read with Q and scaled by 1/sqrt(128). Output uses per-head RMSNorm, stored gamma and **sigmoid(Z)**, not Qwen3.5's SiLU output gate. Each layer has 2 MiB matrix plus 96 KiB convolution history (62.8125 MiB for 30 layers, per sequence, excluding scratch). State reset clears both. No CUDA, MTP or replay snapshots.
+
+Synthetic tests cover analytical sparse recurrence, shared Q/K heads, decay, Z=0, causal history and reset. ASan/UBSan passed with leak detection disabled. The real-weight oracle compiles against b12974 headers.
+
+`tools/qwen4_gdn_probe.cpp` uses real convolution, A, dt, norm weights for layers 0, 1, 10. GGML computes QKVZ and beta/alpha projections for identical deterministic inputs, shared by both paths; **native projection math is not tested yet**. Seven tokens are processed in chunks 3+4 with both independent states carried forward. The oracle computes convolution, SiLU, L2, beta, gate, fused GDN, and sigmoid-gated normalization, comparing intermediate outputs and every recurrent-state value and history at each boundary with abs+relative tolerance 2e-4. Native reset/replay must be exact. Execution on the desktop is pending.
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests/test_qwen4_gdn.cpp -o /tmp/q4-gdn-test
+/tmp/q4-gdn-test
+LLAMA=/mnt/data/sda1/llama.cpp2
+LIBDIR=$(dirname "$(find "$LLAMA/build" -name libggml-base.so -print -quit)")
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -I"$LLAMA/ggml/include" \\
+  tools/qwen4_gdn_probe.cpp -L"$LIBDIR" -Wl,-rpath,"$LIBDIR" -lggml-cpu -lggml-base -o /tmp/q4-gdn
+/tmp/q4-gdn "$MODEL"
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
@@ -172,7 +194,10 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Native CPU raw embedding gather and synthetic tests.
 - [x] Real GGML raw embedding parity (36,864 float values, zero difference).
 - [x] CPU HC mix/combine and final mixer implementation, synthetic tests.
-- [ ] Real HC F32 graph parity on sampled trunk and head weights.
+- [x] Real HC F32 graph parity on sampled trunk and head weights.
+- [x] Native CPU GDN recurrent core and synthetic tests.
+- [ ] Real GDN recurrent-core parity across chunk boundaries.
+- [ ] Native GDN input/output projections (Q4_K, Q5_K, Q6_K, Q8_0 and F32).
 - [ ] Integrate resident weight ownership with forward engine.
 - [ ] Correct short-context inference vs llama.cpp.
 - [ ] SM75 expert/cache optimization.
