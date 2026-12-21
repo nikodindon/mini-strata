@@ -434,6 +434,14 @@ Next resident MoE experiment: keep all 40 F32 router matrices, scalar shared gat
 bash tools/qwen4_profile_cuda_moe.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024
 ```
 
+Desktop resident MoE experiment `cuda-moe-profile.vpwAla` (a68ae599): matched GPU QSA/HC/GDN/head and 1024 MiB cache, 128 fixed IDs. CPU router/shared/reduction 13.4916 s / 9.48737 t/s; CUDA resident MoE 12.6264 s / 10.1375 t/s (+6.85%). MoE 55.5029 -> 46.075 ms/token; route 2.04647 s (15.988 ms/token, includes input upload, router matvec, selection and readback), finish 3.78653 s (29.5823 ms/token, includes routed weight uploads, kernels, shared and merge). Actual resident arena 217907200 bytes, 470 MiB CUDA free. Cache 25709/40960 hits, 122.700 MiB upload/token. Versus matched hybrid MoE top1 109/128 KL 0.0598378543; versus llama CPU oracle top1 114/128 KL 0.0791035017. Modest measured speed gain, slower than previous 10.182 t/s separate run; numerical parity and free generation still not qualified.
+
+Next opt-in router optimization: preserve original F32 router matvec, serial FP64 softmax and selected-weight accumulation order, but use one 256-thread block with parallel exponentiation/normalization and stable warp top8 reductions (lower ID breaks ties), rather than serial scan inside each top-k iteration. Same GPU resident MoE, cache, transfers and expert kernels on both runs. A six-case CUDA synthetic byte-comparison must pass before the optimized run (including ties, extreme softmax underflow, scaling and epsilon); full 128-token logits byte comparison is a strict acceptance gate, not a quality certificate against llama CPU. Host simulation of warp selection topology matched stable sorting on 1000 fixtures; Bash syntax checked. Actual CUDA compilation and timings remain pending. Route wall time includes more than the selection kernel, so no claimed speedup until measured.
+
+```sh
+bash tools/qwen4_profile_cuda_router.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
@@ -473,5 +481,6 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
 - [ ] Release decision after reproducible quality and performance tests.
+
 
 
