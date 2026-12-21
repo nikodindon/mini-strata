@@ -426,6 +426,14 @@ Next experiment: group HC matrices and gamma in one aligned CUDA arena, retainin
 bash tools/qwen4_profile_cuda_qsa.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024
 ```
 
+Desktop QSA/HC arena experiment `cuda-qsa-profile.HGIGBS` (953ae884): matched 1024 MiB cache, all GPU GDN/HC/head, 128 fixed IDs. CPU QSA 16.4659 s / 7.77362 t/s; short dense CUDA QSA 12.5712 s / 10.182 t/s (+30.98%). QSA stage 28.0892 -> 3.13808 ms/token (8.95x). HC arena measured 1210 -> 864 MiB free, 346 MiB cost versus previous separate allocations 700 -> 58 MiB (642 MiB cost); inferred measured reduction 296 MiB, accounting for allocator reporting granularity. QSA bank 186306560 matrix bytes + 5242880 KV bytes, 678 MiB free after allocation. MoE 51.3891 ms/token (52.32% of profile); routed cache batch 3.52095 s across 128 tokens (~27.51 ms/token, includes transfer and output copies), 123.136 MiB weight upload/token, 25663 hits/15297 misses. QSA versus matched CPU QSA top1 116/128, mean KL 0.0506178752; versus llama CPU oracle 115/128, mean KL 0.0626759652. No free-generation or long-context qualification.
+
+Next resident MoE experiment: keep all 40 F32 router matrices, scalar shared gates and Q8_0 shared gate/up/down matrices resident in a single 217907200-byte (207.8125 MiB) aligned arena; GPU dense router, stable softmax/top8 and normalized weights, routed expert DP4A unchanged, GPU shared SwiGLU and weighted reduction. Host still resolves/cache-stages selected expert views; short ID/probability readback is required after routing, but no eight separate expert output vectors are returned. Both runs use GPU QSA/HC/GDN/head and same 1024 MiB routed expert cache. Report real allocated memory, 5120 resident calls, route and finish time, cache counters and full logits comparison. Legacy batch timing remains isolated; resident route/finish measurements include shared/merge and cannot be equated to routed-only batch timing. GPU route rounding/tie behavior can change selected experts. Host-body synthetic route/merge checks (uniform ties, normalizing weights and factor/epsilon, weighted output) and Bash syntax passed; CUDA compilation and real inference test pending. This does not yet overlap PCIe transfers or validate long context, chat or free generation.
+
+```sh
+bash tools/qwen4_profile_cuda_moe.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
@@ -465,4 +473,5 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
 - [ ] Release decision after reproducible quality and performance tests.
+
 
