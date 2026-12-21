@@ -2,12 +2,15 @@
 # Fixed-token paired serial vs warp-parallel router; both resident CUDA MoE.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB] [router|residual]}")
+MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB] [router|residual|moe]}")
 LLAMA=$(realpath "${2:?missing llama checkout}")
-REF=$(realpath "${3:?missing reference directory}")
+REF=$(realpath -e "${3:?missing reference directory}") || {
+  echo "Run inside mini-strata-qwen4 with the existing text128 reference directory." >&2
+  exit 2
+}
 BUDGET=${4:-1024}
 MODE=${5:-router}
-[[ "$MODE" == router || "$MODE" == residual ]] || exit 2
+[[ "$MODE" == router || "$MODE" == residual || "$MODE" == moe ]] || exit 2
 unset STRATA_Q4_RESIDUAL
 [[ "$BUDGET" =~ ^[1-9][0-9]{0,3}$ ]] && (( BUDGET <= 2048 )) || { echo "cache must be 1..2048 MiB" >&2; exit 2; }
 test -r "$MODEL"
@@ -49,14 +52,18 @@ export STRATA_Q4_TRACE=0 STRATA_Q4_PROFILE=1 STRATA_Q4_HC_PRECISION=Q8
 export STRATA_Q4_HEAD_THREADS=8 STRATA_Q4_TRUNK_THREADS=8 STRATA_Q4_WEIGHT_ACCESS=BORROW STRATA_Q4_GRAPH_POOL=0
 export STRATA_Q4_CUDA_GDN_LAYERS=30 STRATA_Q4_CUDA_GDN_MODE=FULL
 export STRATA_Q4_EXPERT_CACHE_MIB="$BUDGET"
-if [[ "$MODE" == residual ]]; then
+if [[ "$MODE" != router ]]; then
   g++ -std=c++17 -O3 -march=native -pthread -DSTRATA_Q4_LLAMA_DOT \
     -Iinclude -I"$LLAMA/ggml/include" tests/test_qwen4_residual.cpp \
     -L"$LIBDIR" -lggml-cpu -lggml-base -o "$RUN/test-residual"
   "$RUN/test-residual" | tee "$RUN/cpu.log"
-  export STRATA_Q4_RESIDUAL=ABBA STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/graph.f32"
+  if [[ "$MODE" == moe ]]; then
+    export STRATA_Q4_RESIDUAL=MOE STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
+  else
+    export STRATA_Q4_RESIDUAL=ABBA STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/graph.f32"
+  fi
   "$RUN/forward" "$MODEL" "$RUN/native.f32" "${IDS[@]}" 2>&1 | tee "$RUN/forward.log"
-  python3 tools/qwen4_summarize_residual.py "$RUN" | tee "$RUN/summary.log"
+  python3 tools/qwen4_summarize_residual.py "$RUN" "$MODE" | tee "$RUN/summary.log"
   python3 tools/qwen4_compare_logits.py "$RUN/native.f32" "$REF/llama.f32" --tokens 128 > "$RUN/llama-parity.log"
   tail -1 "$RUN/llama-parity.log" | tee -a "$RUN/summary.log"
   echo "RESULT_DIR=$RUN" | tee -a "$RUN/summary.log"

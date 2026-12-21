@@ -537,6 +537,22 @@ Pooled step throughput rose from 11.8205 to 14.7560 positions/s (+24.83%). Both 
 
 Next isolate MoE (31.56 of 67.77 ms/position, including 122.7 MiB of uploads per position with transfer time still unknown). Separate cache misses, routed kernels, shared work and synchronization. Compare against identical routes before choosing CPU offload. GDN takes 13.09 ms and both HC mixers together take 9.00 ms. Retaining residuals on device can help mixer boundaries but the two combines alone now cost less than 0.5% of the step.
 
+### Opt-in MoE timing on SM75
+
+Use the Qwen4 checkout that contains the previous 128-ID reference. Allow about 610 MiB for logits plus build space.
+
+```bash
+cd /mnt/data/sda1/mini-strata-work/mini-strata-qwen4
+MODEL=/mnt/data/sda1/models/Qwen4-35B-A3B-IQ2_M.gguf
+bash tools/qwen4_profile_cuda_router.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024 moe
+```
+
+The first pass verifies native combines against GGML. All four measured passes use native combines and the parallel router. A runs without CUDA timing events. B records stream intervals. Order is A B B A. The probe checks the 40,960 selected expert IDs in order against the first pass. The summary checks the cache totals, input IDs, interval counts and all five logit files. Use control_pos_s for fixed-input throughput. time_overhead_pct is the relative increase in step time from A to B, including run variability.
+
+The summary gives milliseconds per input position averaged over both B runs and each run separately. Pack covers the routed input. Upload covers all three weight copies on each miss. Hit and miss cover expert compute after placement. Shared includes its scalar gate. Merge combines the outputs. CUDA events run on stream 0 and are read after the existing blocking output copy. Intervals can include idle gaps while the CPU submits work. They are not pure kernel or DMA times.
+
+Host measurements overlap stream intervals. Upload API time can include host staging. Route and result reads include waiting for preceding work as well as copying. Collect measures event retrieval. Do not add these host measurements to the GPU totals. Compare A and B step times before interpreting small differences. No CPU expert offload or cache policy changes are enabled. Real GPU results pending.
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.

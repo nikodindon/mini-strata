@@ -33,6 +33,7 @@ public:
     CudaResidentMoeRoute route(unsigned layer,const std::vector<float>& input,float scale,float eps);
     std::vector<float> finish(unsigned layer,const std::vector<CudaExpertView>& experts,
                               float clamp,float shared_clamp);
+    void enable_moe_timing();
     void report(size_t tokens)const;
 };
 }

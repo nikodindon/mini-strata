@@ -317,6 +317,7 @@ enum class ResidualMode { Default, Native, Verify };
 struct Forward {
     ResidualMode residual_mode=ResidualMode::Default;
     size_t verified=0;
+    std::vector<unsigned>* route_log=nullptr;
     Vec residual(const Vec& x,const Vec& block,const HcMix& mix,size_t layer,bool ffn){
         if(residual_mode==ResidualMode::Default)return combine(x,block,mix);
         auto y=hc_combine_exact(x,block,mix);
@@ -619,6 +620,7 @@ struct Forward {
                     MoeResult r;
                     if(resident_moe){
                         auto route=gpu_experts->route(unsigned(i),f.mixed,scale,renorm);
+                        if(route_log)route_log->insert(route_log->end(),route.ids.begin(),route.ids.end());
                         r.route.ids.assign(route.ids.begin(),route.ids.end());
                         r.route.probs=std::move(route.probs);
                     }else r.route=moe_route_graph(router,f.mixed,8,scale,renorm);
@@ -847,15 +849,17 @@ int main(int argc,char** argv) {
         if(router_control)throw std::runtime_error("parallel router requires CUDA GDN/expert build");
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
-        const bool ab=mode&&std::string(mode)=="ABBA";
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE or ABBA");
+        const bool breakdown=mode&&std::string(mode)=="MOE";
+        const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
+        std::vector<unsigned> reference_routes;
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA or MOE");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
 #endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false,ResidualMode residual=ResidualMode::Default){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false,ResidualMode residual=ResidualMode::Default,bool timed=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
             std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
@@ -871,6 +875,15 @@ int main(int argc,char** argv) {
 #endif
             std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
             Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head,cuda_hc,cuda_qsa,cuda_moe,parallel_router);
+            std::vector<unsigned> routes;
+            if(breakdown){
+                routes.reserve(ids.size()*40*8);
+                f.route_log=&routes;
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+                if(timed)f.gpu_experts->enable_moe_timing();
+#endif
+                std::cout<<"MOE_EVENTS="<<int(timed)<<std::endl;
+            }
             f.profile.split_residual=mode!=nullptr;
             f.residual_mode=ab?residual:(mode?ResidualMode::Native:ResidualMode::Default);
             if(mode)std::cout<<"RESIDUAL_MODE="<<(f.residual_mode==ResidualMode::Verify?"VERIFY":
@@ -928,6 +941,12 @@ int main(int argc,char** argv) {
                          <<" decode_seconds="<<decode_s<<" decode_tok_s="<<(decode_steps&&decode_s>0?decode_steps/decode_s:0)
                          <<" finish="<<(stopped?"eos":"budget")<<std::endl;
             }
+            if(breakdown){
+                if(routes.size()!=evaluated*40*8)throw std::runtime_error("incomplete MoE routes");
+                if(reference_routes.empty())reference_routes=routes;
+                if(routes!=reference_routes)throw std::runtime_error("ordered MoE routes differ");
+                std::cout<<"MOE_ORDERED_IDS="<<routes.size()<<std::endl;
+            }
             f.profile.report(evaluated);
             if(mode)std::cout<<"RESIDUAL_TIMING step_s="<<step_time<<" write_s="<<write_time<<" argmax_s="<<argmax_time
                              <<" verified="<<f.verified<<std::endl;
@@ -972,7 +991,8 @@ int main(int argc,char** argv) {
                                         ResidualMode::Native,ResidualMode::Default};
             for(size_t i=0;i<5;++i)
                 run(paths[i].c_str(),false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",
-                    expert_mib,true,true,true,true,true,modes[i]);
+                    expert_mib,true,true,true,true,true,
+                    breakdown&&i>0?ResidualMode::Native:modes[i],breakdown&&(i==2||i==3));
         }else{
             if(router_control)run(router_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,true,false);
             run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,

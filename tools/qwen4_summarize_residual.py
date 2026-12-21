@@ -12,13 +12,40 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def summarize(run):
+def moe_profile(field, log, timed):
+    field(f"MOE_EVENTS={int(timed)}$")
+    field("MOE_ORDERED_IDS=40960$")
+    cache = field(r"CUDA_EXPERT_TOTAL budget_mib=(\d+) layers=5120 hits=(\d+) misses=(\d+) "
+                  r"evictions=(\d+) hit_bytes=(\d+) upload_bytes=(\d+) ")
+    hits, misses = map(int, cache[1:3])
+    require(hits + misses == 40960, "expert count mismatch")
+    if not timed:
+        require("MOE_STREAM " not in log and "MOE_HOST_MS " not in log, "unexpected timing")
+        return cache, {}
+    expected = dict(pack=5120, upload=misses, hit=hits, miss=misses, shared=5120, merge=5120)
+    values = {}
+    for key, count in expected.items():
+        total = float(field(rf"MOE_STREAM phase={key} calls={count} ms=(\S+)$"))
+        values[key] = total / 128
+    host = field(r"MOE_HOST_MS upload_api=(\S+) route_read=(\S+) result_read=(\S+) collect=(\S+)$")
+    for key, value in zip(("upload_api", "route_read", "result_read", "collect"), host):
+        values[key] = float(value) / 128
+    require(all(math.isfinite(x) and x >= 0 for x in values.values()), "invalid MoE timing")
+    return cache, values
+
+
+def summarize(run, moe=False):
     ids = (run / "tokens.ids").read_text().split()
     passes = (run / "forward.log").read_text().split("FORWARD_RUN_BEGIN ")[1:]
     require(len(ids) == 128 and len(passes) == 5, "expected 128 IDs and five passes")
     modes = ["VERIFY", "GRAPH", "NATIVE", "NATIVE", "GRAPH"]
     files = ["native.f32.verify", "graph.f32", "native.f32", "native.f32.b2", "native.f32.a2"]
-    steps = {"GRAPH": [], "NATIVE": []}
+    if moe:
+        modes = ["VERIFY"] + ["NATIVE"] * 4
+        files[1] = "control.f32"
+    reference = None
+    samples = []
+    steps = [[], []]
     for i, (log, mode, name) in enumerate(zip(passes, modes, files)):
         def field(pattern):
             matches = re.findall("^" + pattern, log, re.M)
@@ -44,15 +71,34 @@ def summarize(run):
         require(all(math.isfinite(x) and x > 0 for x in (step, write, argmax, combine)), "bad timing")
         path = run / name
         require(path.stat().st_size == 128 * 248320 * 4, f"bad logits size: {name}")
-        require(filecmp.cmp(run / "graph.f32", path, shallow=False), f"logits differ: {name}")
+        require(filecmp.cmp(run / files[1], path, shallow=False), f"logits differ: {name}")
+        timed = i in (2, 3)
+        label = mode
+        if moe:
+            cache, values = moe_profile(field, log, timed)
+            if reference is None:
+                reference = cache
+            require(cache == reference, "cache activity differs between passes")
+            if timed:
+                samples.append(values)
+            label = "EVENTS" if timed else "CONTROL"
         if i:
-            steps[mode].append(step)
-            print(f"{mode} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
+            steps[int(timed)].append(step)
+            print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
-    a, b = (statistics.mean(steps[k]) for k in ("GRAPH", "NATIVE"))
+    a, b = map(statistics.mean, steps)
     print("RESIDUAL_BIT_EXACT=PASS checks=10240 FULL_LOGITS_BIT_EXACT=PASS passes=5")
+    if moe:
+        print(f"MOE_ABBA control_pos_s={128/a:.4f} events_pos_s={128/b:.4f} time_overhead_pct={(b/a-1)*100:.2f}")
+        print(f"ORDERED_ROUTES=PASS hits={reference[1]} misses={reference[2]} "
+              f"upload_mib_pos={int(reference[5])/128/2**20:.3f}")
+        for key in samples[0]:
+            x, y = (sample[key] for sample in samples)
+            print(f"{key} ms_pos={(x+y)/2:.5f} B1={x:.5f} B2={y:.5f}")
+        print("Stream intervals include possible gaps. Host API waits overlap GPU work. Do not sum them.")
+        return
     print(f"FIXED_INPUT graph_pos_s={128/a:.4f} native_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f}")
 
 
 if __name__ == "__main__":
-    summarize(Path(sys.argv[1]))
+    summarize(Path(sys.argv[1]), len(sys.argv) > 2 and sys.argv[2] == "moe")

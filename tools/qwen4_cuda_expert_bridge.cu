@@ -33,6 +33,59 @@ size_t row(const CudaExpertMatrix& m,size_t in,size_t out){
         throw std::runtime_error("invalid expert matrix");
     return in/256*block;
 }
+// Timing markers use stream 0. Read them only after the existing blocking
+// result copy. No extra synchronization inside the expert loop.
+struct MoeTiming {
+    enum Phase {Pack, Upload, Hit, Miss, Shared, Merge, Count};
+    struct Event {
+        cudaEvent_t value{};
+        Event(){check(cudaEventCreate(&value));}
+        ~Event(){cudaEventDestroy(value);}
+        Event(const Event&)=delete;
+        Event& operator=(const Event&)=delete;
+    };
+    struct Interval {Event start,stop; Phase phase=Pack;};
+    std::array<Interval,2*K+3> spans;
+    size_t used=0;
+    std::array<double,Count> elapsed{};
+    std::array<uint64_t,Count> counts{};
+    using Clock=std::chrono::steady_clock;
+    Clock::time_point submitted;
+    double upload_host=0,route_read=0,result_read=0,collect_ms=0;
+    void begin(Phase phase){
+        auto& span=spans.at(used);
+        span.phase=phase;
+        check(cudaEventRecord(span.start.value,0));
+        if(phase==Upload)submitted=Clock::now();
+    }
+    static double ms(Clock::time_point start){
+        return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    }
+    void end(){
+        auto& span=spans.at(used++);
+        if(span.phase==Upload)upload_host+=ms(submitted);
+        check(cudaEventRecord(span.stop.value,0));
+    }
+    void collect(){
+        const auto start=Clock::now();
+        for(size_t j=0;j<used;++j){
+            const auto& span=spans[j];
+            float dt=0;
+            check(cudaEventElapsedTime(&dt,span.start.value,span.stop.value));
+            elapsed[span.phase]+=dt;
+            ++counts[span.phase];
+        }
+        used=0;
+        collect_ms+=ms(start);
+    }
+    void report()const{
+        const char* names[]={"pack","upload","hit","miss","shared","merge"};
+        for(size_t j=0;j<Count;++j)
+            std::cout<<"MOE_STREAM phase="<<names[j]<<" calls="<<counts[j]<<" ms="<<elapsed[j]<<'\n';
+        std::cout<<"MOE_HOST_MS upload_api="<<upload_host<<" route_read="<<route_read
+                 <<" result_read="<<result_read<<" collect="<<collect_ms<<std::endl;
+    }
+};
 struct RouteData {
     float probs[256],weights[K];
     int ids[K];
@@ -215,12 +268,16 @@ struct CudaExpertCache::Impl {
     Device<float> input{expert_cuda_detail::N},gate{expert_cuda_detail::F},up{expert_cuda_detail::F},hidden{expert_cuda_detail::F},output{expert_cuda_detail::K*expert_cuda_detail::N};
     ExpertCodebooks books;
     std::unique_ptr<expert_cuda_detail::ResidentMoe> resident;
+    std::unique_ptr<expert_cuda_detail::MoeTiming> timing;
     uint64_t staging_misses=0,staging_bytes=0,layers=0;
     double seconds=0;
     explicit Impl(size_t mib):budget(mib),bytes(expert_cuda_detail::arena_size(mib)),index(bytes),arena(bytes){}
     void run_routed(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
         auto& a=*this;
+        using Timing=expert_cuda_detail::MoeTiming;
+        if(timing)timing->begin(Timing::Pack);
         launch_pack(15,a.input.p,expert_cuda_detail::N,a.packed_input.p);
+        if(timing)timing->end();
         std::set<unsigned> ids;
         for(size_t j=0;j<expert_cuda_detail::K;++j){
             const auto& e=experts[j];
@@ -233,17 +290,21 @@ struct CudaExpertCache::Impl {
             else{++a.staging_misses;a.staging_bytes+=bytes;}
             auto* g=a.arena.p+off;auto* u=g+e.gate.bytes;auto* d=u+e.up.bytes;
             if(!hit){
+                if(timing)timing->begin(Timing::Upload);
                 // Default stream orders overwrite/eviction after earlier reads.
                 // Source pointers refer to immutable resident host weights.
                 check(cudaMemcpyAsync(g,e.gate.data,e.gate.bytes,cudaMemcpyHostToDevice,0));
                 check(cudaMemcpyAsync(u,e.up.data,e.up.bytes,cudaMemcpyHostToDevice,0));
                 check(cudaMemcpyAsync(d,e.down.data,e.down.bytes,cudaMemcpyHostToDevice,0));
+                if(timing)timing->end();
             }
+            if(timing)timing->begin(hit?Timing::Hit:Timing::Miss);
             launch_expert(e.gate.type,g,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,rg,a.gate.p,a.books);
             launch_expert(e.up.type,u,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,ru,a.up.p,a.books);
             expert_cuda_detail::swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,clamp);check(cudaGetLastError());
             launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
             launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
+            if(timing)timing->end();
         }
     }
 
@@ -277,6 +338,10 @@ void CudaExpertCache::enable_resident_moe(const std::vector<CudaResidentMoeWeigh
     p->resident=std::make_unique<expert_cuda_detail::ResidentMoe>(weights,parallel);
     std::cout<<"CUDA_ROUTER_MODE="<<(parallel?"WARP_PARALLEL":"SERIAL")<<std::endl;
 }
+void CudaExpertCache::enable_moe_timing(){
+    if(!p->resident||p->layers||p->timing)throw std::runtime_error("expected a fresh resident MoE");
+    p->timing=std::make_unique<expert_cuda_detail::MoeTiming>();
+}
 CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<float>& x,float scale,float eps){
     using namespace expert_cuda_detail;
     auto& a=*p;
@@ -292,7 +357,9 @@ CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<flo
     if(d.parallel)select_route_parallel<<<1,256>>>(d.logits.p,d.routing.p,scale,eps);
     else select_route<<<1,1>>>(d.logits.p,d.routing.p,scale,eps);
     check(cudaGetLastError());
+    const auto read_start=a.timing?MoeTiming::Clock::now():start;
     check(cudaMemcpy(&d.selected,d.routing.p,sizeof(RouteData),cudaMemcpyDeviceToHost));
+    if(a.timing)a.timing->route_read+=MoeTiming::ms(read_start);
     CudaResidentMoeRoute r;
     for(size_t k=0;k<K;++k){
         if(d.selected.ids[k]<0||d.selected.ids[k]>=256||!std::isfinite(d.selected.weights[k]))
@@ -318,6 +385,7 @@ std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<Cuda
     auto start=std::chrono::steady_clock::now();
     a.run_routed(layer,experts,clamp);
     const auto& w=d.layers[layer];
+    if(a.timing)a.timing->begin(MoeTiming::Shared);
     launch_pack(8,a.input.p,N,d.q8_input.p);
     launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
     launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
@@ -325,10 +393,15 @@ std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<Cuda
     launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
     launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
     launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.input.p),N,1,N*4,d.sg.p);
+    if(a.timing){a.timing->end();a.timing->begin(MoeTiming::Merge);}
     merge_output<<<N/256,256>>>(a.output.p,d.shared.p,d.sg.p,d.routing.p,d.result.p);check(cudaGetLastError());
+    if(a.timing)a.timing->end();
     std::vector<float> out(N);
+    const auto read_start=a.timing?MoeTiming::Clock::now():start;
     check(cudaMemcpy(out.data(),d.result.p,N*sizeof(float),cudaMemcpyDeviceToHost));
+    if(a.timing)a.timing->result_read+=MoeTiming::ms(read_start);
     for(float v:out)if(!std::isfinite(v))throw std::runtime_error("nonfinite resident MoE output");
+    if(a.timing)a.timing->collect();
     d.pending=-1;++d.calls;++a.layers;
     d.finish_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     return out;
@@ -345,6 +418,7 @@ void CudaExpertCache::report(size_t tokens)const{
              <<" batch_seconds=";
     if(a.resident)std::cout<<"not_isolated";else std::cout<<a.seconds;
     std::cout<<std::endl;
+    if(a.timing)a.timing->report();
     if(a.resident)std::cout<<"CUDA_MOE_TOTAL calls="<<a.resident->calls
         <<" route_seconds="<<a.resident->route_seconds<<" finish_seconds="<<a.resident->finish_seconds
         <<" combined_ms_per_token="<<1000*(a.resident->route_seconds+a.resident->finish_seconds)/tokens<<std::endl;
