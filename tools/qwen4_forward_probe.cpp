@@ -39,6 +39,7 @@
 #include <iostream>
 #include <cerrno>
 #include <memory>
+#include <cstdlib>
 #include "qwen4_forward_trace.hpp"
 
 using namespace strata;
@@ -70,8 +71,9 @@ struct Stored {
 };
 class Resident {
     std::map<std::string,Stored> weights;
+    std::map<std::string,Vec> hc_f32;
 public:
-    explicit Resident(const GgufFile& g) {
+    explicit Resident(const GgufFile& g,bool precise_hc=false) {
         std::vector<const TensorInfo*> order;
         uint64_t total=0;
         for(auto& t:g.tensors()) {
@@ -81,11 +83,26 @@ public:
                 throw std::runtime_error("invalid tensor extent "+t.name);
             total+=n;order.push_back(&t);
         }
+        // Optional F32 expansion of the 160 Q8_0 trunk HC matrices only.
+        // Keep the original payload intact; the output HC head is BF16.
+        uint64_t extra=0;size_t hc_count=0;
+        auto is_hc=[](const TensorInfo& t){
+            return t.name.rfind("blk.",0)==0 &&
+                   (t.name.find(".hc_attn_")!=std::string::npos||t.name.find(".hc_ffn_")!=std::string::npos) &&
+                   (t.name.find("_down_inject.weight")!=std::string::npos||t.name.find("_up.weight")!=std::string::npos);
+        };
+        if(precise_hc)for(auto* t:order)if(is_hc(*t)){
+            if(t->type!=8||t->shape.size()!=2||t->elements()>(SIZE_MAX-extra)/sizeof(float))
+                throw std::runtime_error("unexpected F32 HC expansion "+t->name);
+            extra+=t->elements()*sizeof(float);++hc_count;
+        }
+        if(precise_hc&&hc_count!=4*L)throw std::runtime_error("unexpected trunk HC matrix count");
+        std::cout<<"HC_F32_CACHE_BYTES="<<extra<<std::endl;
         // Exactly the audited trunk, excluding the optional MTP layer.
         if(order.size()!=882)throw std::runtime_error("unexpected trunk tensor count");
         std::ifstream mem("/proc/meminfo");std::string line;uint64_t available=0;
         while(std::getline(mem,line))if(line.rfind("MemAvailable:",0)==0)available=std::stoull(line.substr(13))*1024;
-        if(!available||available<total+(uint64_t(1)<<30))throw std::runtime_error("not enough available RAM for resident trunk + 1 GiB margin");
+        if(!available||available<total+extra+(uint64_t(1)<<30))throw std::runtime_error("not enough available RAM for resident trunk, HC expansion and 1 GiB margin");
         std::sort(order.begin(),order.end(),[](auto* a,auto* b){return a->offset<b->offset;});
         std::ifstream file(g.path(),std::ios::binary);
         if(!file)throw std::runtime_error("cannot open model");
@@ -105,6 +122,18 @@ public:
             weights.emplace(t->name,std::move(s));
         }
         std::cout<<"RESIDENT_LOADED bytes="<<done<<std::endl;
+        if(precise_hc){
+            for(const auto& item:weights)if(is_hc(item.second.info)){
+                const auto& t=item.second;const size_t in=t.info.shape[0],out=t.info.shape[1];
+                DenseProjection m{t.info.type,t.data.get(),t.bytes,in,out};
+                const size_t stride=m.validate();Vec decoded(in*out);
+                for(size_t row=0;row<out;++row)
+                    decode_dense_row(m.type,m.data+row*stride,stride,decoded.data()+row*in,in);
+                hc_f32.emplace(item.first,std::move(decoded));
+            }
+            if(hc_f32.size()!=hc_count)throw std::runtime_error("incomplete F32 HC expansion");
+            std::cout<<"HC_F32_CACHE_READY tensors="<<hc_f32.size()<<" bytes="<<extra<<std::endl;
+        }
     }
     const Stored& get(const std::string& k,const std::vector<uint64_t>& shape) const {
         auto i=weights.find(k);
@@ -114,6 +143,14 @@ public:
     DenseProjection mat(const std::string& k,size_t in,size_t out)const {
         auto& t=get(k,out==1?std::vector<uint64_t>{in}:std::vector<uint64_t>{in,out});
         DenseProjection m{t.info.type,t.data.get(),t.bytes,in,out};m.validate();return m;
+    }
+    DenseProjection hc_mat(const std::string& k,size_t in,size_t out)const {
+        auto it=hc_f32.find(k);
+        if(it==hc_f32.end())return mat(k,in,out);
+        get(k,{in,out});
+        const auto& v=it->second;
+        DenseProjection m{0,reinterpret_cast<const uint8_t*>(v.data()),v.size()*sizeof(float),in,out};
+        m.validate();return m;
     }
     Vec small(const std::string& k,const std::vector<uint64_t>& shape)const {
         auto& t=get(k,shape);Vec v(t.info.elements());
@@ -127,8 +164,8 @@ public:
     }
 };
 static HcMix mix(const Resident& w,const std::string& p,const Vec& x,float eps,bool inject) {
-    auto d=w.mat(p+(inject?"_down_inject.weight":"_down.weight"),C,R+(inject?4:0));
-    auto u=w.mat(p+"_up.weight",R,C);
+    auto d=w.hc_mat(p+(inject?"_down_inject.weight":"_down.weight"),C,R+(inject?4:0));
+    auto u=w.hc_mat(p+"_up.weight",R,C);
     const auto gamma=w.small(p+"_norm.weight",{C});
     const HcMatrix hd{d.type,d.data,d.bytes,d.in,d.out},hu{u.type,u.data,u.bytes,u.in,u.out};
 #ifdef STRATA_Q4_LLAMA_HC_GRAPH
@@ -168,7 +205,7 @@ struct Forward {
     std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
     size_t pos=0;
-    Forward(const Resident& weights,const GgufFile& model):w(weights),g(model),
+    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false):w(weights),g(model),
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
         cfg(hash_config(g)),hash(cfg) {
@@ -178,6 +215,7 @@ struct Forward {
             size_t end=0;limit=std::stoul(v,&end);
             if(end!=std::strlen(v)||limit>30)throw std::runtime_error("invalid GDN GPU layer count");
         }
+        if(force_cpu)limit=0;
         if(limit)cuda_gdn_initialize();
         for(size_t i=0;i<L;++i)if(i%4!=3){
             if(used<limit){
@@ -201,6 +239,7 @@ struct Forward {
         std::cout<<"CUDA_GDN_LAYERS="<<used<<"/30 (diagnostic)"<<std::endl;
         if(limit)cuda_gdn_report_memory();
 #else
+        (void)force_cpu;
         for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<ForwardGdnState>();
 #endif
     }
@@ -358,21 +397,41 @@ int main(int argc,char** argv) {
 #else
         std::cout<<"QSA_MODE=NATIVE_SCALAR"<<std::endl;
 #endif
-        Q4Trace dump(argv[2]);
-        Resident r(g);Forward f(r,g);
-        std::ofstream out(argv[2],std::ios::binary|std::ios::trunc);
-        if(!out)throw std::runtime_error("cannot open logits file");
-        for(size_t i=0;i<ids.size();++i) {
-            auto start=std::chrono::steady_clock::now();
-            auto logits=f.step(ids[i],i==0,dump);
-            out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
-            if(!out)throw std::runtime_error("cannot write logits");
-            size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
-            std::cout<<"TOKEN pos="<<i<<" id="<<ids[i]<<" argmax="<<best<<" logit="<<logits[best]
-              <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
-        }
-        dump.finish();
-        out.close();if(!out)throw std::runtime_error("logits close failed");
+        const std::string policy=std::getenv("STRATA_Q4_HC_PRECISION")?std::getenv("STRATA_Q4_HC_PRECISION"):"Q8";
+        if(policy!="Q8"&&policy!="BOTH_F32")throw std::runtime_error("unknown HC precision policy");
+#ifndef STRATA_Q4_LLAMA_HC_GRAPH
+        if(policy!="Q8")throw std::runtime_error("F32 HC requires the HC graph diagnostic");
+#endif
+        const char* paired=std::getenv("STRATA_Q4_PAIRED_CPU_OUTPUT");
+#ifndef STRATA_Q4_CUDA_GDN_CHAIN
+        if(paired)throw std::runtime_error("paired run requires CUDA GDN build");
+#endif
+        if(paired&&(!*paired||std::string(paired)==argv[2]||std::ifstream(paired,std::ios::binary).good()))
+            throw std::runtime_error("invalid or existing paired CPU output");
+        std::cout<<"HC_PRECISION="<<policy<<std::endl;
+        Resident r(g,policy=="BOTH_F32");
+        auto run=[&](const char* path,bool force_cpu){
+            std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
+            Q4Trace dump(path);Forward f(r,g,force_cpu);
+            std::ofstream out(path,std::ios::binary|std::ios::trunc);
+            if(!out)throw std::runtime_error("cannot open logits file");
+            for(size_t i=0;i<ids.size();++i) {
+                auto start=std::chrono::steady_clock::now();
+                auto logits=f.step(ids[i],i==0,dump);
+                out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
+                if(!out)throw std::runtime_error("cannot write logits");
+                size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
+                std::cout<<"TOKEN pos="<<i<<" id="<<ids[i]<<" argmax="<<best<<" logit="<<logits[best]
+                  <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
+            }
+            dump.finish();
+            out.close();if(!out)throw std::runtime_error("logits close failed");
+            std::cout<<"FORWARD_RUN_END output="<<path<<std::endl;
+        };
+        // Recreate every recurrent, PLE and QSA state for each run. Shared
+        // host weights are immutable; the CPU run creates no GPU GDN state.
+        if(paired)run(paired,true);
+        run(argv[2],false);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
