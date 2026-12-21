@@ -8,6 +8,8 @@
 #include "strata/qwen4/moe_graph.hpp"
 #include "strata/qwen4/qsa.hpp"
 #include "strata/qwen4/qsa_graph.hpp"
+#include <array>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 
@@ -18,14 +20,26 @@ using W=GdnWeights;
 constexpr size_t N=2048,F=512,E=256;
 struct Trace {
     std::map<std::pair<uint32_t,std::string>,std::vector<Vec>> records;
-    explicit Trace(const char* path) {
+    explicit Trace(const char* path,bool hc_only=false) {
         std::ifstream f(path,std::ios::binary);
         char magic[8]; if(!f.read(magic,8)||std::memcmp(magic,"Q4TRACE1",8))throw std::runtime_error("invalid trace magic");
+        f.seekg(0,std::ios::end);const auto end=f.tellg();f.seekg(8);
+        if(!f||end<8)throw std::runtime_error("invalid trace extent");
         uint32_t h[3];
         while(f.read(reinterpret_cast<char*>(h),sizeof h)) {
             if(h[0]>=128||!h[1]||h[1]>128||!h[2]||h[2]>1000000)throw std::runtime_error("invalid trace record");
-            std::string name(h[1],' '); Vec v(h[2]);
-            if(!f.read(name.data(),h[1])||!f.read(reinterpret_cast<char*>(v.data()),v.size()*sizeof(float)))throw std::runtime_error("truncated trace");
+            std::string name(h[1],' ');
+            if(!f.read(name.data(),h[1]))throw std::runtime_error("truncated trace name");
+            const auto off=f.tellg();const auto bytes=std::streamoff(h[2])*std::streamoff(sizeof(float));
+            if(off<0||end-off<std::streamoff(bytes))throw std::runtime_error("truncated trace payload");
+            if(hc_only) {
+                bool pos=h[0]==0||h[0]==1||h[0]==2||h[0]==9||h[0]==69||h[0]==117;
+                bool keep=pos&&(name=="hc_init"||name=="hc_mixed-0"||name=="linear_attn_out-0");
+                keep|=h[0]==0&&(name=="l_last-6"||name=="hc_mixed-7"||name=="attn_output-7");
+                if(!keep){f.seekg(std::streamoff(bytes),std::ios::cur);if(!f)throw std::runtime_error("trace seek failed");continue;}
+            }
+            Vec v(h[2]);
+            if(!f.read(reinterpret_cast<char*>(v.data()),v.size()*sizeof(float)))throw std::runtime_error("truncated trace");
             for(float x:v)if(!std::isfinite(x))throw std::runtime_error("nonfinite trace");
             records[{h[0],name}].push_back(std::move(v));
         }
@@ -354,6 +368,71 @@ static void moe_qsa_probe(const GgufFile& g,const Trace& t,bool qsa_only=false) 
     }
     std::cout<<"MOE QSA REPLAY COMPLETE (diagnostic, no parity threshold)\n";
 }
+// Replay the first HC FFN drift using both saved forward traces. Reconstruct
+// the actual HC graph from each trace's residual and attention output, then
+// swap one input at a time to separate propagation from a local arithmetic bug.
+static void hc_boundary_probe(const GgufFile& g,const Trace& ref,const Trace& native) {
+    const float eps=opt(g,"qwen4exp.attention.layer_norm_rms_epsilon");
+    size_t matches=0,cases=0;
+    for(const auto& item:std::array<std::pair<size_t,uint32_t>,7>{{{0,0},{0,1},{0,2},{0,9},{0,69},{0,117},{7,0}}}) {
+        const auto layer=item.first;const auto pos=item.second;
+        const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
+        const std::string input=layer?"l_last-"+std::to_string(layer-1):"hc_init";
+        const std::string output=(layer==7?"attn_output":"linear_attn_out")+suffix;
+        auto ad=matrix(g,p+"hc_attn_down_inject.weight",4*N,260);
+        auto au=matrix(g,p+"hc_attn_up.weight",256,4*N);
+        auto fd=matrix(g,p+"hc_ffn_down_inject.weight",4*N,260);
+        auto fu=matrix(g,p+"hc_ffn_up.weight",256,4*N);
+        auto ag=small(g,p+"hc_attn_norm.weight",{4*N});
+        auto fg=small(g,p+"hc_ffn_norm.weight",{4*N});
+        auto mix=[&](const Vec& x,const Vec& gamma,const DenseProjection& d,const DenseProjection& u) {
+            return hc_mix_graph(x,gamma,{d.type,d.data,d.bytes,d.in,d.out},
+                               {u.type,u.data,u.bytes,u.in,u.out},eps,true);
+        };
+        auto ffn=[&](const Vec& x){return mix(x,fg,fd,fu);};
+        const auto& rx=ref.get(pos,input,4*N);const auto& nx=native.get(pos,input,4*N);
+        const auto& ro=ref.get(pos,output,N);const auto& no=native.get(pos,output,N);
+        const auto ra=mix(rx,ag,ad,au),na=mix(nx,ag,ad,au);
+        const auto rmid=hc_combine_graph(rx,ro,ra),nmid=hc_combine_graph(nx,no,na);
+        const auto rf=ffn(rmid),nf=ffn(nmid);
+        const auto& rat=ref.get(pos,"hc_mixed"+suffix,N,0,2);
+        const auto& nat=native.get(pos,"hc_mixed"+suffix,N,0,2);
+        const auto& rft=ref.get(pos,"hc_mixed"+suffix,N,1,2);
+        const auto& nft=native.get(pos,"hc_mixed"+suffix,N,1,2);
+        std::cout<<"HC BOUNDARY LAYER "<<layer<<" STEP "<<pos<<'\n';
+        compare("ref reconstructed attention vs trace",ra.mixed,rat);
+        compare("native reconstructed attention vs trace",na.mixed,nat);
+        compare("ref reconstructed ffn vs trace",rf.mixed,rft);
+        compare("native reconstructed ffn vs trace",nf.mixed,nft);
+        auto exact=[](const Vec& a,const Vec& b){return a.size()==b.size()&&
+            std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0;};
+        const bool ok=exact(ra.mixed,rat)&&exact(na.mixed,nat)&&exact(rf.mixed,rft)&&exact(nf.mixed,nft);
+        ++cases;matches+=ok;std::cout<<"  TRACE RECONSTRUCTION "<<(ok?"BIT EXACT":"DIFFERS")<<'\n';
+        compare("incoming residual native vs ref",nx,rx);
+        compare("attention output native vs ref",no,ro);
+        compare("attention inject native vs ref",Vec(na.inject.begin(),na.inject.end()),Vec(ra.inject.begin(),ra.inject.end()));
+        compare("ffn residual before norm",nmid,rmid);
+        compare("ffn norm",nf.norm,rf.norm);
+        packing("HC FFN down",fd,nf.norm,rf.norm);
+        compare("ffn down projected",nf.projected,rf.projected);
+        compare("ffn low SiLU",nf.low,rf.low);
+        packing("HC FFN up",fu,nf.low,rf.low);
+        compare("ffn up gate",nf.gate,rf.gate);
+        compare("ffn mixed",nf.mixed,rf.mixed);
+        const auto out_only=ffn(hc_combine_graph(rx,no,ra));
+        const auto residual_only=ffn(hc_combine_graph(nx,ro,na));
+        compare("swap native attention output only vs ref",out_only.mixed,rf.mixed);
+        compare("swap native attention output only vs native",out_only.mixed,nf.mixed);
+        compare("swap native residual/inject only vs ref",residual_only.mixed,rf.mixed);
+        compare("swap native residual/inject only vs native",residual_only.mixed,nf.mixed);
+        packing("HC FFN down output-only",fd,out_only.norm,rf.norm);
+        packing("HC FFN up output-only",fu,out_only.low,rf.low);
+        packing("HC FFN down residual-only",fd,residual_only.norm,rf.norm);
+        packing("HC FFN up residual-only",fu,residual_only.low,rf.low);
+    }
+    std::cout<<"HC TRACE RECONSTRUCTION BIT EXACT "<<matches<<"/"<<cases<<'\n';
+    std::cout<<"HC BOUNDARY COMPLETE (diagnostic, not a forward parity gate)\n";
+}
 static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& native) {
     if(ref.steps()!=native.steps())throw std::runtime_error("trace step count mismatch");
     for(uint32_t pos=0;pos<ref.steps();++pos)for(size_t layer:{0u,1u,2u,4u,5u,6u,8u,9u,10u}) {
@@ -390,17 +469,25 @@ static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& nativ
 #endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa|--qsa-matrix|--ple-conv]");
+        const bool hc_boundary=argc==5&&std::string(argv[3])=="--hc-boundary";
+        if(argc!=3&&argc!=4&&!hc_boundary)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa|--qsa-matrix|--ple-conv|--hc-boundary native.f32.trace]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
         std::cout<<"MODE NATIVE_F32\n";
 #endif
-        Trace t(argv[2]);GgufFile g(argv[1]);
+        Trace t(argv[2],hc_boundary);GgufFile g(argv[1]);
         auto* arch=g.get("general.architecture");
         if(!arch||arch->s!="qwen4exp"||opt(g,"qwen4exp.embedding_length")!=N||
            opt(g,"qwen4exp.expert_count")!=E||opt(g,"qwen4exp.expert_used_count")!=8)
             throw std::runtime_error("wrong model contract");
+        if(hc_boundary) {
+#ifdef STRATA_Q4_LLAMA_DOT
+            hc_boundary_probe(g,t,Trace(argv[4],true));return 0;
+#else
+            throw std::runtime_error("HC boundary mode requires STRATA_Q4_LLAMA_DOT");
+#endif
+        }
         if(argc==4) {
 #ifdef STRATA_Q4_LLAMA_DOT
             if(std::string(argv[3])=="--hc-graph")hc_probe(g,t);
