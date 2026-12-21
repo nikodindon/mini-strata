@@ -31,6 +31,83 @@ size_t row(const CudaExpertMatrix& m,size_t in,size_t out){
         throw std::runtime_error("invalid expert matrix");
     return in/256*block;
 }
+struct RouteData {
+    float probs[256],weights[K];
+    int ids[K];
+};
+__global__ void select_route(const float* logits,RouteData* data,float scale,float eps){
+    // 256 logits; sequential stable selection, no full sort or graph allocation.
+    float maximum=logits[0];
+    for(int j=1;j<256;++j)maximum=fmaxf(maximum,logits[j]);
+    double total=0;
+    for(int j=0;j<256;++j){data->probs[j]=expf(logits[j]-maximum);total+=data->probs[j];}
+    for(int j=0;j<256;++j)data->probs[j]=float(data->probs[j]/total);
+    double denom=0;
+    for(int k=0;k<K;++k){
+        int best=-1;
+        for(int j=0;j<256;++j){
+            bool excluded=false;for(int z=0;z<k;++z)if(data->ids[z]==j)excluded=true;
+            if(!excluded&&(best<0||data->probs[j]>data->probs[best]))best=j;
+        }
+        data->ids[k]=best;denom+=data->probs[best];
+    }
+    denom=eps>0?denom+eps:fmax(denom,6.103515625e-5);
+    for(int k=0;k<K;++k)data->weights[k]=float(data->probs[data->ids[k]]/denom)*(scale==0?1.f:scale);
+}
+__global__ void merge_output(const float* routed,const float* shared,const float* sg,
+                              const RouteData* route,float* output){
+    int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=N)return;
+    float sum=__fmul_rn(route->weights[0],routed[j]);
+    for(int k=1;k<K;++k)sum=__fadd_rn(sum,__fmul_rn(route->weights[k],routed[k*N+j]));
+    output[j]=__fadd_rn(sum,__fmul_rn(sigmoid_device(sg[0]),shared[j]));
+}
+size_t align_moe(size_t n){return (n+255)&~size_t(255);}
+size_t dense_row_moe(const CudaExpertMatrix& m,unsigned type,size_t in,size_t out){
+    size_t stride=type==0?in*4:in/32*34;
+    if(m.type!=type||m.in!=in||m.out!=out||!m.data||m.bytes!=stride*out)
+        throw std::runtime_error("invalid resident MoE matrix");
+    return stride;
+}
+struct ResidentMoe {
+    struct Layer {const uint8_t *router,*shared_gate,*gate,*up,*down;};
+    Device<uint8_t> weights;
+    std::vector<Layer> layers;
+    Device<float> logits{256},sg{1},shared{N},result{N};
+    Device<uint8_t> q8_input{N/32*34},q8_hidden{F/32*34};
+    Device<RouteData> routing{1};
+    RouteData selected{};
+    int pending=-1;
+    double route_seconds=0,finish_seconds=0;
+    uint64_t calls=0;
+    static size_t bytes(const std::vector<CudaResidentMoeWeights>& ws){
+        if(ws.size()!=40)throw std::runtime_error("resident MoE requires 40 layers");
+        size_t n=0;
+        for(const auto& w:ws){
+            dense_row_moe(w.router,0,N,256);dense_row_moe(w.shared_gate,0,N,1);
+            dense_row_moe(w.gate,8,N,F);dense_row_moe(w.up,8,N,F);dense_row_moe(w.down,8,F,N);
+            for(const auto* m:{&w.router,&w.shared_gate,&w.gate,&w.up,&w.down})n+=align_moe(m->bytes);
+        }
+        return n;
+    }
+    static size_t checked(const std::vector<CudaResidentMoeWeights>& w){
+        size_t n=bytes(w),free=0,total=0;check(cudaMemGetInfo(&free,&total));
+        if(free<n+256*MIB+128*1024)throw std::runtime_error("resident MoE leaves less than 256 MiB CUDA reserve; lower cache");
+        return n;
+    }
+    explicit ResidentMoe(const std::vector<CudaResidentMoeWeights>& w):weights(checked(w)){
+        size_t off=0,cap=bytes(w);
+        auto copy=[&](const CudaExpertMatrix& m){
+            if(align_moe(m.bytes)>cap-off)throw std::runtime_error("resident MoE arena overflow");
+            auto* p=weights.p+off;off+=align_moe(m.bytes);
+            check(cudaMemcpy(p,m.data,m.bytes,cudaMemcpyHostToDevice));return p;
+        };
+        for(const auto& x:w)layers.push_back({copy(x.router),copy(x.shared_gate),copy(x.gate),copy(x.up),copy(x.down)});
+        size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
+        if(free<128*MIB)throw std::runtime_error("resident MoE actual reserve below 128 MiB");
+        std::cout<<"CUDA_MOE_RESIDENT layers="<<layers.size()<<" bytes="<<off<<" free_mib="<<free/MIB<<std::endl;
+    }
+};
 }
 struct CudaExpertCache::Impl {
     size_t budget,bytes;
@@ -38,9 +115,39 @@ struct CudaExpertCache::Impl {
     Device<uint8_t> arena,packed_input{expert_cuda_detail::N/256*292},packed_hidden{expert_cuda_detail::F/256*292};
     Device<float> input{expert_cuda_detail::N},gate{expert_cuda_detail::F},up{expert_cuda_detail::F},hidden{expert_cuda_detail::F},output{expert_cuda_detail::K*expert_cuda_detail::N};
     ExpertCodebooks books;
+    std::unique_ptr<expert_cuda_detail::ResidentMoe> resident;
     uint64_t staging_misses=0,staging_bytes=0,layers=0;
     double seconds=0;
     explicit Impl(size_t mib):budget(mib),bytes(expert_cuda_detail::arena_size(mib)),index(bytes),arena(bytes){}
+    void run_routed(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
+        auto& a=*this;
+        launch_pack(15,a.input.p,expert_cuda_detail::N,a.packed_input.p);
+        std::set<unsigned> ids;
+        for(size_t j=0;j<expert_cuda_detail::K;++j){
+            const auto& e=experts[j];
+            if(e.id>=256||!ids.insert(e.id).second)throw std::runtime_error("invalid expert id");
+            const auto rg=expert_cuda_detail::row(e.gate,expert_cuda_detail::N,expert_cuda_detail::F),ru=expert_cuda_detail::row(e.up,expert_cuda_detail::N,expert_cuda_detail::F),rd=expert_cuda_detail::row(e.down,expert_cuda_detail::F,expert_cuda_detail::N);
+            size_t bytes=e.gate.bytes+e.up.bytes+e.down.bytes;
+            if(bytes>a.bytes)throw std::runtime_error("expert too large");
+            size_t off=0;bool hit=false;
+            if(a.budget){auto slot=a.index.access(layer*256+e.id,bytes);off=slot.offset;hit=slot.hit;}
+            else{++a.staging_misses;a.staging_bytes+=bytes;}
+            auto* g=a.arena.p+off;auto* u=g+e.gate.bytes;auto* d=u+e.up.bytes;
+            if(!hit){
+                // Default stream orders overwrite/eviction after earlier reads.
+                // Source pointers refer to immutable resident host weights.
+                check(cudaMemcpyAsync(g,e.gate.data,e.gate.bytes,cudaMemcpyHostToDevice,0));
+                check(cudaMemcpyAsync(u,e.up.data,e.up.bytes,cudaMemcpyHostToDevice,0));
+                check(cudaMemcpyAsync(d,e.down.data,e.down.bytes,cudaMemcpyHostToDevice,0));
+            }
+            launch_expert(e.gate.type,g,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,rg,a.gate.p,a.books);
+            launch_expert(e.up.type,u,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,ru,a.up.p,a.books);
+            expert_cuda_detail::swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,clamp);check(cudaGetLastError());
+            launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
+            launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
+        }
+    }
+
 };
 CudaExpertCache::CudaExpertCache(size_t budget):p(std::make_unique<Impl>(budget)){
     size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
@@ -54,38 +161,73 @@ std::vector<std::vector<float>> CudaExpertCache::step(unsigned layer,const std::
         throw std::runtime_error("invalid CUDA routed expert batch");
     auto start=std::chrono::steady_clock::now();
     auto& a=*p;
+    if(a.resident)throw std::runtime_error("legacy MoE invoked with resident mode");
     check(cudaMemcpy(a.input.p,x.data(),expert_cuda_detail::N*sizeof(float),cudaMemcpyHostToDevice));
-    launch_pack(15,a.input.p,expert_cuda_detail::N,a.packed_input.p);
-    std::set<unsigned> ids;
-    for(size_t j=0;j<expert_cuda_detail::K;++j){
-        const auto& e=experts[j];
-        if(e.id>=256||!ids.insert(e.id).second)throw std::runtime_error("invalid expert id");
-        const auto rg=expert_cuda_detail::row(e.gate,expert_cuda_detail::N,expert_cuda_detail::F),ru=expert_cuda_detail::row(e.up,expert_cuda_detail::N,expert_cuda_detail::F),rd=expert_cuda_detail::row(e.down,expert_cuda_detail::F,expert_cuda_detail::N);
-        size_t bytes=e.gate.bytes+e.up.bytes+e.down.bytes;
-        if(bytes>a.bytes)throw std::runtime_error("expert too large");
-        size_t off=0;bool hit=false;
-        if(a.budget){auto slot=a.index.access(layer*256+e.id,bytes);off=slot.offset;hit=slot.hit;}
-        else{++a.staging_misses;a.staging_bytes+=bytes;}
-        auto* g=a.arena.p+off;auto* u=g+e.gate.bytes;auto* d=u+e.up.bytes;
-        if(!hit){
-            // Default stream orders overwrite/eviction after earlier reads.
-            // Source pointers refer to immutable resident host weights.
-            check(cudaMemcpyAsync(g,e.gate.data,e.gate.bytes,cudaMemcpyHostToDevice,0));
-            check(cudaMemcpyAsync(u,e.up.data,e.up.bytes,cudaMemcpyHostToDevice,0));
-            check(cudaMemcpyAsync(d,e.down.data,e.down.bytes,cudaMemcpyHostToDevice,0));
-        }
-        launch_expert(e.gate.type,g,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,rg,a.gate.p,a.books);
-        launch_expert(e.up.type,u,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,ru,a.up.p,a.books);
-        expert_cuda_detail::swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,clamp);check(cudaGetLastError());
-        launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
-        launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
-    }
+    a.run_routed(layer,experts,clamp);
     std::vector<float> flat(expert_cuda_detail::K*expert_cuda_detail::N);
     check(cudaMemcpy(flat.data(),a.output.p,flat.size()*sizeof(float),cudaMemcpyDeviceToHost));
     std::vector<std::vector<float>> out;
     for(size_t j=0;j<expert_cuda_detail::K;++j)out.emplace_back(flat.begin()+j*expert_cuda_detail::N,flat.begin()+(j+1)*expert_cuda_detail::N);
     for(float v:flat)if(!std::isfinite(v))throw std::runtime_error("nonfinite CUDA expert output");
     ++a.layers;a.seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return out;
+}
+void CudaExpertCache::enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights){
+    if(p->resident||p->layers)throw std::runtime_error("resident MoE already initialized or used");
+    p->resident=std::make_unique<expert_cuda_detail::ResidentMoe>(weights);
+}
+CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<float>& x,float scale,float eps){
+    using namespace expert_cuda_detail;
+    auto& a=*p;
+    if(!a.resident||layer>=40||x.size()!=N||!std::isfinite(scale)||scale<0||!std::isfinite(eps)||eps<0)
+        throw std::runtime_error("invalid resident MoE route");
+    auto& d=*a.resident;
+    if(d.pending!=-1)throw std::runtime_error("unfinished resident route");
+    auto start=std::chrono::steady_clock::now();
+    const auto& w=d.layers[layer];
+    check(cudaMemcpy(a.input.p,x.data(),N*sizeof(float),cudaMemcpyHostToDevice));
+    auto* raw=reinterpret_cast<const uint8_t*>(a.input.p);
+    launch(0,w.router,raw,N,256,N*4,d.logits.p);
+    select_route<<<1,1>>>(d.logits.p,d.routing.p,scale,eps);check(cudaGetLastError());
+    check(cudaMemcpy(&d.selected,d.routing.p,sizeof(RouteData),cudaMemcpyDeviceToHost));
+    CudaResidentMoeRoute r;
+    for(size_t k=0;k<K;++k){
+        if(d.selected.ids[k]<0||d.selected.ids[k]>=256||!std::isfinite(d.selected.weights[k]))
+            throw std::runtime_error("invalid resident route result");
+        r.ids[k]=unsigned(d.selected.ids[k]);
+    }
+    r.probs.assign(d.selected.probs,d.selected.probs+256);
+    for(float v:r.probs)if(!std::isfinite(v))throw std::runtime_error("nonfinite router probability");
+    d.pending=int(layer);
+    d.route_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return r;
+}
+std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp,float shared_clamp){
+    using namespace expert_cuda_detail;
+    auto& a=*p;
+    if(!a.resident||layer>=40||experts.size()!=K||!std::isfinite(clamp)||clamp<0||
+       !std::isfinite(shared_clamp)||shared_clamp<0)
+        throw std::runtime_error("invalid resident MoE finish");
+    auto& d=*a.resident;
+    if(d.pending!=int(layer))throw std::runtime_error("resident MoE route/finish mismatch");
+    for(size_t j=0;j<K;++j)if(experts[j].id!=unsigned(d.selected.ids[j]))
+        throw std::runtime_error("resident MoE selected ID mismatch");
+    auto start=std::chrono::steady_clock::now();
+    a.run_routed(layer,experts,clamp);
+    const auto& w=d.layers[layer];
+    launch_pack(8,a.input.p,N,d.q8_input.p);
+    launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
+    launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
+    swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,shared_clamp);check(cudaGetLastError());
+    launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
+    launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
+    launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.input.p),N,1,N*4,d.sg.p);
+    merge_output<<<N/256,256>>>(a.output.p,d.shared.p,d.sg.p,d.routing.p,d.result.p);check(cudaGetLastError());
+    std::vector<float> out(N);
+    check(cudaMemcpy(out.data(),d.result.p,N*sizeof(float),cudaMemcpyDeviceToHost));
+    for(float v:out)if(!std::isfinite(v))throw std::runtime_error("nonfinite resident MoE output");
+    d.pending=-1;++d.calls;++a.layers;
+    d.finish_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     return out;
 }
 void CudaExpertCache::report(size_t tokens)const{
@@ -97,6 +239,12 @@ void CudaExpertCache::report(size_t tokens)const{
              <<" hit_bytes="<<i.hit_bytes<<" upload_bytes="<<miss_bytes
              <<" used_bytes="<<i.used<<" peak_bytes="<<i.peak
              <<" upload_mib_per_token="<<double(miss_bytes)/expert_cuda_detail::MIB/tokens
-             <<" batch_seconds="<<a.seconds<<std::endl;
+             <<" batch_seconds=";
+    if(a.resident)std::cout<<"not_isolated";else std::cout<<a.seconds;
+    std::cout<<std::endl;
+    if(a.resident)std::cout<<"CUDA_MOE_TOTAL calls="<<a.resident->calls
+        <<" route_seconds="<<a.resident->route_seconds<<" finish_seconds="<<a.resident->finish_seconds
+        <<" combined_ms_per_token="<<1000*(a.resident->route_seconds+a.resident->finish_seconds)/tokens<<std::endl;
 }
 } // namespace strata::qwen4
+
