@@ -82,17 +82,23 @@ public:
         auto* normalized=norm(gated,w.norm_conv);compute(c,normalized);
         PleResult r;r.key=get(key);r.query=get(query);r.gate=get(gate);r.gated=get(gated);r.normalized=get(normalized);
         Context cc;
-        constexpr size_t L=W::HIST+1;std::vector<float> packed(L*W::C);
+        // Reference CPU replay (32 positions, 262144 outputs): round each
+        // product to F32, sum in F64, round once to F32 before GGML SiLU.
+        // The small standalone GGML matmul used here previously followed a
+        // different accumulation path. Volatile enforces the product rounding
+        // boundary and prevents contraction into a fused multiply-add.
+        std::vector<float> raw(W::C);
         for(size_t j=0;j<W::C;++j){
-            for(size_t t=0;t<W::HIST;++t)packed[j*L+t]=history[t*W::C+j];
-            packed[j*L+W::HIST]=r.normalized[j];
+            double sum=0;
+            for(size_t tap=0;tap<W::K;++tap){
+                const float x=tap==W::K-1?r.normalized[j]
+                                         :history[(tap*W::DIL)*W::C+j];
+                const volatile float product=x*w.conv[j*W::K+tap];
+                sum+=double(product);
+            }
+            raw[j]=float(sum);
         }
-        auto* kernel=tensor(cc,w.conv,W::K,1,W::C);
-        auto* shape=ggml_new_tensor_2d(cc,GGML_TYPE_F32,W::K,1);
-        auto* cols=ggml_im2col(cc,shape,tensor(cc,packed,L,1,W::C),1,0,0,0,W::DIL,0,false,GGML_TYPE_F32);
-        auto* y=ggml_mul_mat(cc,kernel,ggml_reshape_4d(cc,cols,W::K,1,W::C,1));
-        auto* z=ggml_reshape_3d(cc,ggml_cont(cc,ggml_permute(cc,y,2,1,0,3)),W::N,W::H,1);
-        auto* conv=ggml_silu(cc,z);
+        auto* conv=ggml_silu(cc,tensor(cc,raw,W::N,W::H,1));
         auto* output=ggml_add(cc,tensor(cc,h,W::N,W::H,1),ggml_add(cc,tensor(cc,r.gated,W::N,W::H,1),conv));
         compute(cc,output);r.conv=get(conv);r.output=get(output);
         std::move(history.begin()+W::C,history.end(),history.begin());
