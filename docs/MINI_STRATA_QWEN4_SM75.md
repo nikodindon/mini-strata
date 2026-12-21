@@ -375,6 +375,14 @@ nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude -I"$LLAMA/ggml/include" tools/qwen4_cu
 LD_LIBRARY_PATH="$LIBDIR:${LD_LIBRARY_PATH:-}" /tmp/q4-cuda-expert "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace | tee benchmarks/qwen4/cuda-expert-parity.log
 ```
 
+Desktop native IQ expert projection isolation: PASS 108/108 matrices, 110592 output values, 648/648 Q8_K activation blocks exact, all outside=0, maximum absolute error 9.53674e-7, per-category NRMSE <= 1.073e-7. Resident dot timings 13.89–16.41 microseconds/matrix on SM75. Actual integrated chain quality not established.
+
+Next opt-in GPU expert diagnostic: keep CPU graph router, shared expert and ordered reduction; routed gate/up/SwiGLU/down run on CUDA from original quantized matrices. Single byte-bounded contiguous arena, best-fit extents and global LRU with coalescing, possible extra evictions from fragmentation. Immutable resident host pointers are uploaded on misses (pageable host memory/default stream); staging mode reuses just one 2 MiB slot. Batch returns eight outputs once per layer. 1536 MiB initial budget, minimum 256 MiB CUDA reserve before scratch. Report real hit/miss/eviction and upload bytes; no SSD access on forward. Three fixed-token runs per resident load, same GDN FULL, six CPU workers, BORROW; CPU experts then GPU staging then GPU cache. Strict byte comparison staging vs cache; quality comparison of all modes vs llama oracle is diagnostic, not numerical certification. Host allocator self-test (50,000 randomized accesses) and shell syntax passed; CUDA compilation and desktop execution pending. Fixed order, no transfer overlap optimization, no long-context or free generation yet.
+
+```sh
+bash tools/qwen4_profile_experts.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1536
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
@@ -407,7 +415,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] 128-token real-text prefix CPU reference gate: 31,784,960 logits and 5,120/5,120 residual tensors bit-exact.
 - [x] Native CUDA GDN recurrent core on three sampled layers, 128 real trace positions, tolerance and reset/replay passed.
 - [x] Native CUDA GDN full state path (convolution and input preparation included), three sampled layers, 128 real trace positions.
-- [ ] SM75 expert/cache optimization.
+- [x] Native CUDA IQ2_S/IQ3_S/IQ4_XS isolated expert projection parity (108 matrices).
+- [ ] SM75 integrated expert/cache optimization.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
 - [ ] Release decision after reproducible quality and performance tests.
