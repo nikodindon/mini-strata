@@ -520,7 +520,22 @@ The fifth argument selects the residual experiment. Omitting it retains the seri
 
 The harness first compares synthetic vectors against the linked GGML. With `STRATA_Q4_RESIDUAL=ABBA` it loads the model once and uses the parallel router for every pass. A verification pass checks all 10,240 combines against GGML and reports the first mismatch. Four fresh runs follow in graph, native, native, graph order. The summary requires identical input IDs and byte-identical full logits across all five files. It reports step throughput separately from writes and argmax. The final llama.cpp top-1 score measures a separate reference difference. These fixed positions do not qualify free generation.
 
-Local CPU test on AMD EPYC 9V74, GCC 14, llama.cpp b12974 (72a780e), -O3 -march=native, five runs. All 657,920 synthetic float values matched per run. Median elapsed time for 80 width-2048 combines was 8.48 ms with GGML and 0.175 ms native. This isolated microbenchmark does not predict Ryzen or end-to-end speed. SM75 execution with the real model remains pending.
+Local CPU test on AMD EPYC 9V74, GCC 14, llama.cpp b12974 (72a780e), -O3 -march=native, five runs. All 657,920 synthetic float values matched per run. Median elapsed time for 80 width-2048 combines was 8.48 ms with GGML and 0.175 ms native. This isolated microbenchmark does not predict Ryzen or end-to-end speed. The following run measures the full step on the target machine.
+
+#### GTX 1650 SUPER result — 2026-12-21
+
+User run `cuda-residual-profile.X6dH2D` on 5b8d17e39, Qwen4 35B IQ2_M, 128 fixed IDs, parallel router, 1024 MiB expert cache. The verification pass checked 10,240 combines. The harness reports byte-identical full logits across all five passes. Top-1 agreement with llama.cpp remains 114/128.
+
+| Timed pass | Step positions/s | Both combines ms/position | Logit writes ms/position |
+|---|---:|---:|---:|
+| Graph A1 | 11.6643 | 16.9143 | 96.8883 |
+| Native B1 | 14.7940 | 0.3201 | 23.3870 |
+| Native B2 | 14.7181 | 0.3248 | 25.8354 |
+| Graph A2 | 11.9810 | 15.7154 | 32.1783 |
+
+Pooled step throughput rose from 11.8205 to 14.7560 positions/s (+24.83%). Both combines fell from 16.315 to 0.322 ms/position. Treat native as the next experimental baseline. Preserve the graph control. Full logit file writes vary substantially and are outside step timing. The two native TOKEN series including those writes and argmax yield 10.80 positions/s. Neither metric measures free generation.
+
+Next isolate MoE (31.56 of 67.77 ms/position, including 122.7 MiB of uploads per position with transfer time still unknown). Separate cache misses, routed kernels, shared work and synchronization. Compare against identical routes before choosing CPU offload. GDN takes 13.09 ms and both HC mixers together take 9.00 ms. Retaining residuals on device can help mixer boundaries but the two combines alone now cost less than 0.5% of the step.
 
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
