@@ -202,7 +202,15 @@ Reference desktop, GTX 1650 SUPER (SM75), IQ2_M model, 128 real-text trace posit
 
 All raw output, gated output (scalar and llama trace references), final matrix comparisons and GPU prefix reset/replay passed. Zero values outside tolerance; maximum gated-vs-llama absolute error 1.43051e-06. Mean kernel time across sampled layers is 0.104552 ms/token; this excludes host transfers, input preparation, projections and the rest of the model, and is not end-to-end throughput.
 
-The optional `--full` mode added at `7d42109e` moves the causal convolution, its history, SiLU, Q/K L2 normalization and beta/alpha preparation to CUDA as well. It compares prepared Q/K, V, beta/gate and bypass Z, final convolution history (bit-exact), recurrence and reset/replay. It still consumes recorded reference projections and is not a full native layer or engine. GPU validation of this new mode is pending.
+The optional `--full` mode added at `7d42109e` moves the causal convolution, its history, SiLU, Q/K L2 normalization and beta/alpha preparation to CUDA as well. It compares prepared Q/K, V, beta/gate and bypass Z, final convolution history (bit-exact), recurrence and reset/replay. It still consumes recorded reference projections and is not a full native layer or engine. On the reference desktop, the full state mode passed at all 128 positions for layers 0, 1, 10. All 24 numerical comparisons passed (11,034,624 scalar comparisons, zero outside tolerance), final convolution history bit-exact and GPU reset/replay passed on all three layers. Maximum gated-vs-llama error 1.43051e-06; maximum final matrix NRMSE 9.47062e-07.
+
+| Layer | Mean full state kernels ms/token | Gated vs llama NRMSE |
+|---:|---:|---:|
+| 0 | 0.117671 | 1.51109e-07 |
+| 1 | 0.115263 | 2.13241e-07 |
+| 10 | 0.115586 | 2.31743e-07 |
+
+Mean 0.116173 ms/token/layer, versus 0.104552 ms for the recurrent core alone. Both timings exclude transfers and matrix projections.
 
 ```sh
 nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude tools/qwen4_cuda_gdn_probe.cu -o /tmp/q4-cuda-gdn
@@ -242,7 +250,7 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Strict 32-token CPU reference gate: bit-exact logits and 1,280/1,280 residual tensors after PLE rounding correction.
 - [x] 128-token real-text prefix CPU reference gate: 31,784,960 logits and 5,120/5,120 residual tensors bit-exact.
 - [x] Native CUDA GDN recurrent core on three sampled layers, 128 real trace positions, tolerance and reset/replay passed.
-- [ ] Native CUDA GDN full state path (convolution and input preparation included).
+- [x] Native CUDA GDN full state path (convolution and input preparation included), three sampled layers, 128 real trace positions.
 - [ ] SM75 expert/cache optimization.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
