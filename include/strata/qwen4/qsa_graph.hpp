@@ -71,6 +71,50 @@ public:
         }
         return r;
     }
+
+    // Isolate the matrix layout and cache padding of the reference graph.
+    // Extra cells are zero-filled and masked out, not additional history.
+    // The logical attention result must remain identical regardless of padding.
+    QsaResult query_batched(const W& w,const std::vector<float>& qgate,
+                            const std::vector<float>& iq,size_t alignment,bool fused) const {
+        using namespace hc_graph_detail;
+        w.validate();
+        if(!used_||used_>128||alignment>256||qgate.size()!=2*W::H*W::D||iq.size()!=W::IH*W::I)
+            throw std::invalid_argument("QSA batched geometry");
+        const size_t slots=alignment?((used_+alignment-1)/alignment)*alignment:used_;
+        QsaResult r;std::vector<float> raw(W::H*W::D),gate(raw.size());
+        for(size_t h=0;h<W::H;++h){
+            std::copy_n(qgate.data()+2*h*W::D,W::D,raw.data()+h*W::D);
+            std::copy_n(qgate.data()+(2*h+1)*W::D,W::D,gate.data()+h*W::D);
+        }
+        r.q=norm_rope(raw,w.q_norm,W::H,used_-1,w);
+        r.iq=norm_rope(iq,w.iq_norm,W::IH,used_-1,w);
+        r.cells.resize(used_);std::iota(r.cells.begin(),r.cells.end(),0);
+        Context c;
+        // Match the GQA matrix dimensions: K[D, slots, HK], Q[D, 1, H],
+        // V[slots, D, HK]. GGML broadcasts each KV head to its query group.
+        std::vector<float> k(W::HK*slots*W::D,0),v(k.size(),0);
+        for(size_t kh=0;kh<W::HK;++kh)for(size_t t=0;t<used_;++t){
+            auto off=(t*W::HK+kh)*W::D;
+            std::copy_n(keys_.data()+off,W::D,k.data()+(kh*slots+t)*W::D);
+            for(size_t j=0;j<W::D;++j)v[(kh*W::D+j)*slots+t]=values_[off+j];
+        }
+        auto tensor=[&](const std::vector<float>& data,size_t n,size_t rows,size_t heads) {
+            auto* a=ggml_new_tensor_3d(c,GGML_TYPE_F32,n,rows,heads);
+            if(ggml_nbytes(a)!=data.size()*sizeof(float))throw std::runtime_error("QSA matrix size");
+            std::memcpy(a->data,data.data(),ggml_nbytes(a));return a;
+        };
+        auto* score=ggml_mul_mat(c,tensor(k,W::D,slots,W::HK),tensor(r.q,W::D,1,W::H));
+        std::vector<float> mask(slots,-std::numeric_limits<float>::infinity());
+        std::fill_n(mask.begin(),used_,0.f);
+        auto* m=f32(c,mask,slots);
+        // Fused versus separate scale/mask tests different GGML reduction paths.
+        auto* prob=fused?ggml_soft_max_ext(c,score,m,w.scale,0.f)
+                        :ggml_soft_max(c,ggml_add(c,ggml_scale(c,score,w.scale),m));
+        auto* pre=ggml_mul_mat(c,tensor(v,slots,W::D,W::HK),prob);
+        auto* gated=ggml_mul(c,pre,ggml_sigmoid(c,tensor(gate,W::D,1,W::H)));
+        compute(c,gated);r.pregate=get(pre);r.gated=get(gated);return r;
+    }
 };
 }
 #endif
