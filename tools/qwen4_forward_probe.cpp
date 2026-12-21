@@ -10,6 +10,9 @@
 #include "strata/qwen4/hc_graph.hpp"
 #endif
 #include "strata/qwen4/gated_delta.hpp"
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+#include "strata/qwen4/cuda_gdn_bridge.hpp"
+#endif
 #ifdef STRATA_Q4_LLAMA_STATE_GRAPH
 #ifndef STRATA_Q4_LLAMA_DOT
 #error "state graph requires GGML CPU dot diagnostic"
@@ -159,6 +162,9 @@ struct Forward {
     PleHashConfig cfg;PleHash hash;
     ForwardPleState ple;
     std::array<std::unique_ptr<ForwardGdnState>,L> gdn;
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+    std::array<std::unique_ptr<CudaGdnLayer>,L> gpu_gdn;
+#endif
     std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
     size_t pos=0;
@@ -166,7 +172,37 @@ struct Forward {
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
         cfg(hash_config(g)),hash(cfg) {
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+        size_t limit=30, used=0;
+        if(const char* v=std::getenv("STRATA_Q4_CUDA_GDN_LAYERS")){
+            size_t end=0;limit=std::stoul(v,&end);
+            if(end!=std::strlen(v)||limit>30)throw std::runtime_error("invalid GDN GPU layer count");
+        }
+        if(limit)cuda_gdn_initialize();
+        for(size_t i=0;i<L;++i)if(i%4!=3){
+            if(used<limit){
+                using G=GdnWeights;G a;a.eps=eps;
+                const auto p="blk."+std::to_string(i)+".";
+                a.conv=w.small(p+"ssm_conv1d.weight",{G::K,G::C});
+                a.dt=w.small(p+"ssm_dt.bias",{G::HV});a.a=w.small(p+"ssm_a",{G::HV});
+                a.norm=w.small(p+"ssm_norm.weight",{G::D});
+                auto view=[&](const char* name,size_t in,size_t out){
+                    auto m=w.mat(p+name,in,out);
+                    std::cout<<"CUDA_GDN_MATRIX "<<p+name<<" type="<<m.type<<std::endl;
+                    return CudaGdnMatrixView{m.type,m.data,m.bytes,m.in,m.out};
+                };
+                gpu_gdn[i]=std::make_unique<CudaGdnLayer>(a,
+                    view("attn_qkv_gate.weight",N,G::C+G::V),
+                    view("ssm_beta_alpha.weight",N,2*G::HV),
+                    view("ssm_out.weight",G::V,N));
+                ++used;
+            }else gdn[i]=std::make_unique<ForwardGdnState>();
+        }
+        std::cout<<"CUDA_GDN_LAYERS="<<used<<"/30 (diagnostic)"<<std::endl;
+        if(limit)cuda_gdn_report_memory();
+#else
         for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<ForwardGdnState>();
+#endif
     }
     Vec step(int32_t id,bool trace,Q4Trace& dump) {
         if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
@@ -198,6 +234,17 @@ struct Forward {
             auto att=mix(w,p+"hc_attn",x,eps,true);Vec out;
             const std::string suffix="-"+std::to_string(i);
             dump.put(pos,"hc_mixed"+suffix,att.mixed);
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+            if(gpu_gdn[i]){
+                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled());
+                dump.put(pos,"linear_attn_qkvz"+suffix,r.qkvz);
+                dump.put(pos,"beta_alpha"+suffix,r.ba);
+                // GPU raw convolution is not exported by the shared kernels.
+                dump.put(pos,"final_output"+suffix,r.gated);
+                out=std::move(r.output);
+                dump.put(pos,"linear_attn_out"+suffix,out);
+            } else
+#endif
             if(gdn[i]) {
                 using G=GdnWeights;G a;a.eps=eps;
                 a.conv=small("ssm_conv1d.weight",{G::K,G::C});a.dt=small("ssm_dt.bias",{G::HV});
@@ -326,6 +373,10 @@ int main(int argc,char** argv) {
         }
         dump.finish();
         out.close();if(!out)throw std::runtime_error("logits close failed");
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+        std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
+#else
         std::cout<<"QWEN4 NATIVE CPU FORWARD: COMPLETE (parity not yet established)"<<std::endl;
+#endif
     } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
