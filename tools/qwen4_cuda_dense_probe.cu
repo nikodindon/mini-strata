@@ -39,6 +39,49 @@ __device__ int signed_byte(unsigned x){return x<128?int(x):int(x)-256;}
 __device__ void put16(uint8_t* p,unsigned v){p[0]=uint8_t(v);p[1]=uint8_t(v>>8);}
 __device__ void put32(uint8_t* p,unsigned v){for(int i=0;i<4;++i)p[i]=uint8_t(v>>(8*i));}
 
+// Explicit IEEE binary16 round-to-nearest-even conversion for a nonnegative
+// float scale. Avoid dependence on the CUDA half intrinsics / byte-store
+// lowering in this compatibility path. Covers zero, subnormals and overflow.
+__device__ uint16_t scale_fp16_rne(float x){
+    const unsigned bits=__float_as_uint(x);
+    const unsigned exp=(bits>>23)&255u,frac=bits&0x7fffffu;
+    if(exp==255u)return frac?0x7e00u:0x7c00u;
+    if(exp==0u)return 0;
+    const int e=int(exp)-127;
+    if(e>15)return 0x7c00u;
+    if(e<-25)return 0;
+    if(e<-14){
+        const unsigned m=frac|0x800000u;
+        const int shift=-e-1;
+        const unsigned base=m>>shift,rem=m&((1u<<shift)-1u),half=1u<<(shift-1);
+        return uint16_t(base+(rem>half||(rem==half&&(base&1u))));
+    }
+    const unsigned base=(unsigned(e+15)<<10)|(frac>>13);
+    const unsigned rem=frac&8191u;
+    return uint16_t(base+(rem>4096u||(rem==4096u&&(base&1u))));
+}
+__global__ void test_scale_conversion(const float* x,uint16_t* out,int n){
+    int i=threadIdx.x;
+    if(i<n)out[i]=scale_fp16_rne(x[i]);
+}
+static void check_scale_conversion(){
+    const float x[]={0.f,1.f,1.f+0x1p-11f,1.f+0x3p-11f,
+                     0x1p-24f,0x1p-25f,0x3p-25f,65504.f,65520.f,
+                     0x1.8e8p-9f};
+    const uint16_t expected[]={0,0x3c00,0x3c00,0x3c02,1,0,2,0x7bff,0x7c00,0x1a3a};
+    constexpr int n=sizeof(x)/sizeof(x[0]);
+    Device<float> dx(n);Device<uint16_t> dy(n);
+    uint16_t got[n]{};
+    check(cudaMemcpy(dx.p,x,sizeof(x),cudaMemcpyHostToDevice));
+    test_scale_conversion<<<1,32>>>(dx.p,dy.p,n);check(cudaGetLastError());
+    check(cudaMemcpy(got,dy.p,sizeof(got),cudaMemcpyDeviceToHost));
+    for(int i=0;i<n;++i)if(got[i]!=expected[i]){
+        std::cerr<<"FP16 case="<<i<<" got="<<got[i]<<" expected="<<expected[i]<<'\n';
+        throw std::runtime_error("FP16 scale conversion self-test failed");
+    }
+    std::cout<<"FP16 SCALE CONVERSION SELF-TEST: PASS "<<n<<"/"<<n<<'\n';
+}
+
 // Q8_0: unsigned scale and signed code. Q8_K: scale sign follows
 // the signed extremum, with first-index tie breaking, and 16 block sums.
 // Exact CPU compatibility is measured, not assumed.
@@ -67,7 +110,8 @@ __global__ void pack_q8(const float* x,uint8_t* dst){
         if constexpr(N==32){
             d=__fdiv_rn(fabsf(m),127.f);
             inv=m==0?0:__fdiv_rn(127.f,fabsf(m));
-            put16(p,__half_as_ushort(__float2half_rn(d)));
+            // Q8_0 stride 34 and cudaMalloc base are both 2-byte aligned.
+            *reinterpret_cast<uint16_t*>(p)=scale_fp16_rne(d);
         }else{
             inv=m==0?0:__fdiv_rn(-127.f,m);
             d=m==0?0:__fdiv_rn(1.f,inv);
@@ -344,6 +388,7 @@ int main(int argc,char** argv){
         std::cout<<"DEVICE "<<prop.name<<" sm_"<<prop.major<<prop.minor<<"\nMODE "<<(gpu_pack?"CUDA_DP4A_GPU_PACK":"CUDA_DP4A_CPU_PACK_DIAGNOSTIC")<<'\n';
         GgufFile g(argv[1]);auto* arch=g.get("general.architecture");
         if(!arch||arch->s!="qwen4exp")throw std::runtime_error("wrong architecture");
+        if(gpu_pack)check_scale_conversion();
         ggml_cpu_init();Trace trace(argv[2]);bool ok=true;
         for(unsigned l:{0u,1u,10u}){
             ok=test(g,trace,l,"attn_qkv_gate.weight",2048,12288,"hc_mixed","linear_attn_qkvz",2,gpu_pack)&&ok;
