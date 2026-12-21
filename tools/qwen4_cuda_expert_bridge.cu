@@ -3,6 +3,8 @@
 #include "strata/qwen4/cuda_expert_kernels.cuh"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <math_constants.h>
 #include <iostream>
 #include <chrono>
 #include <set>
@@ -54,6 +56,102 @@ __global__ void select_route(const float* logits,RouteData* data,float scale,flo
     denom=eps>0?denom+eps:fmax(denom,6.103515625e-5);
     for(int k=0;k<K;++k)data->weights[k]=float(data->probs[data->ids[k]]/denom)*(scale==0?1.f:scale);
 }
+// Fixed 256-way router, 8 warps. Keep the serial reference's FP64 sum
+// order and stable tie break; parallelize exp/normalization and top-k.
+__device__ void route_warp_best(float& value,int& id){
+    for(int delta=16;delta;delta>>=1){
+        float v=__shfl_down_sync(0xffffffffu,value,delta);
+        int i=__shfl_down_sync(0xffffffffu,id,delta);
+        if((threadIdx.x%32)+delta<32&&(v>value||(v==value&&i<id))){
+            value=v;id=i;
+        }
+    }
+}
+__global__ void select_route_parallel(const float* logits,RouteData* data,float scale,float eps){
+    int j=threadIdx.x,warp=j/32,lane=j%32;
+    __shared__ float warp_value[8],prob[256],maximum;
+    __shared__ int warp_id[8],winner,bad;
+    __shared__ double total;
+    // Reject invalid input without risking an invalid index during reduction.
+    if(j==0)bad=0;__syncthreads();
+    float x=logits[j];
+    if(!isfinite(x))atomicExch(&bad,1);
+    __syncthreads();
+    if(bad){
+        if(j<K){data->ids[j]=-1;data->weights[j]=0;}
+        data->probs[j]=0;return;
+    }
+    float v=x;int id=j;
+    route_warp_best(v,id);
+    if(lane==0){warp_value[warp]=v;warp_id[warp]=id;}
+    __syncthreads();
+    if(warp==0){
+        v=lane<8?warp_value[lane]:-CUDART_INF_F;
+        id=lane<8?warp_id[lane]:256;
+        route_warp_best(v,id);
+        if(lane==0)maximum=v;
+    }
+    __syncthreads();
+    prob[j]=expf(x-maximum);
+    __syncthreads();
+    if(j==0){
+        double s=0;for(int i=0;i<256;++i)s+=prob[i];total=s;
+    }
+    __syncthreads();
+    float p=float(prob[j]/total);
+    prob[j]=p;
+    data->probs[j]=p;
+    // Each lane keeps its own score in a register. Mask only the previously
+    // selected lane, even when some softmax probabilities underflow to zero.
+    v=p;
+    for(int k=0;k<int(K);++k){
+        float candidate=v;int index=j;
+        route_warp_best(candidate,index);
+        if(lane==0){warp_value[warp]=candidate;warp_id[warp]=index;}
+        __syncthreads();
+        if(warp==0){
+            candidate=lane<8?warp_value[lane]:-CUDART_INF_F;
+            index=lane<8?warp_id[lane]:256;
+            route_warp_best(candidate,index);
+            if(lane==0){winner=index;data->ids[k]=index;}
+        }
+        __syncthreads();
+        // Copy winner before another iteration can overwrite shared storage.
+        int chosen=winner;
+        __syncthreads();
+        if(j==chosen)v=-CUDART_INF_F;
+    }
+    if(j==0){
+        double denom=0;
+        for(int k=0;k<int(K);++k)denom+=prob[data->ids[k]];
+        denom=eps>0?denom+eps:fmax(denom,6.103515625e-5);
+        for(int k=0;k<int(K);++k)
+            data->weights[k]=float(prob[data->ids[k]]/denom)*(scale==0?1.f:scale);
+    }
+}
+void router_self_test(){
+    Device<float> logits(256);
+    Device<RouteData> a(1),b(1);
+    for(int test=0;test<6;++test){
+        std::vector<float> x(256);
+        for(int j=0;j<256;++j){
+            if(test==1)x[j]=float(j)*.04f;
+            if(test==2)x[j]=float(j%13-6);
+            if(test==3)x[j]=(j==19)?90.f:-90.f;
+            if(test==4)x[j]=std::sin(float(j)*1.2345f)*7;
+            if(test==5)x[j]=float((j*37)%256)*.0001f;
+        }
+        const float scale=test==4?2.f:1.f,eps=test==5?.001f:0.f;
+        check(cudaMemcpy(logits.p,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice));
+        select_route<<<1,1>>>(logits.p,a.p,scale,eps);check(cudaGetLastError());
+        select_route_parallel<<<1,256>>>(logits.p,b.p,scale,eps);check(cudaGetLastError());
+        RouteData ra{},rb{};
+        check(cudaMemcpy(&ra,a.p,sizeof(ra),cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(&rb,b.p,sizeof(rb),cudaMemcpyDeviceToHost));
+        if(std::memcmp(&ra,&rb,sizeof(ra))!=0)throw std::runtime_error("parallel CUDA router synthetic mismatch case "+std::to_string(test));
+    }
+    std::cout<<"CUDA_ROUTER_SELF_TEST bit_exact=6/6"<<std::endl;
+}
 __global__ void merge_output(const float* routed,const float* shared,const float* sg,
                               const RouteData* route,float* output){
     int j=blockIdx.x*blockDim.x+threadIdx.x;
@@ -78,6 +176,7 @@ struct ResidentMoe {
     Device<RouteData> routing{1};
     RouteData selected{};
     int pending=-1;
+    bool parallel=false;
     double route_seconds=0,finish_seconds=0;
     uint64_t calls=0;
     static size_t bytes(const std::vector<CudaResidentMoeWeights>& ws){
@@ -95,7 +194,7 @@ struct ResidentMoe {
         if(free<n+256*MIB+128*1024)throw std::runtime_error("resident MoE leaves less than 256 MiB CUDA reserve; lower cache");
         return n;
     }
-    explicit ResidentMoe(const std::vector<CudaResidentMoeWeights>& w):weights(checked(w)){
+    explicit ResidentMoe(const std::vector<CudaResidentMoeWeights>& w,bool fast):weights(checked(w)),parallel(fast){
         size_t off=0,cap=bytes(w);
         auto copy=[&](const CudaExpertMatrix& m){
             if(align_moe(m.bytes)>cap-off)throw std::runtime_error("resident MoE arena overflow");
@@ -172,9 +271,11 @@ std::vector<std::vector<float>> CudaExpertCache::step(unsigned layer,const std::
     ++a.layers;a.seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     return out;
 }
-void CudaExpertCache::enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights){
+void CudaExpertCache::enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights,bool parallel){
     if(p->resident||p->layers)throw std::runtime_error("resident MoE already initialized or used");
-    p->resident=std::make_unique<expert_cuda_detail::ResidentMoe>(weights);
+    if(parallel)expert_cuda_detail::router_self_test();
+    p->resident=std::make_unique<expert_cuda_detail::ResidentMoe>(weights,parallel);
+    std::cout<<"CUDA_ROUTER_MODE="<<(parallel?"WARP_PARALLEL":"SERIAL")<<std::endl;
 }
 CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<float>& x,float scale,float eps){
     using namespace expert_cuda_detail;
@@ -188,7 +289,9 @@ CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<flo
     check(cudaMemcpy(a.input.p,x.data(),N*sizeof(float),cudaMemcpyHostToDevice));
     auto* raw=reinterpret_cast<const uint8_t*>(a.input.p);
     launch(0,w.router,raw,N,256,N*4,d.logits.p);
-    select_route<<<1,1>>>(d.logits.p,d.routing.p,scale,eps);check(cudaGetLastError());
+    if(d.parallel)select_route_parallel<<<1,256>>>(d.logits.p,d.routing.p,scale,eps);
+    else select_route<<<1,1>>>(d.logits.p,d.routing.p,scale,eps);
+    check(cudaGetLastError());
     check(cudaMemcpy(&d.selected,d.routing.p,sizeof(RouteData),cudaMemcpyDeviceToHost));
     CudaResidentMoeRoute r;
     for(size_t k=0;k<K;++k){
@@ -247,4 +350,5 @@ void CudaExpertCache::report(size_t tokens)const{
         <<" combined_ms_per_token="<<1000*(a.resident->route_seconds+a.resident->finish_seconds)/tokens<<std::endl;
 }
 } // namespace strata::qwen4
+
 
