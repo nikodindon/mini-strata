@@ -13,6 +13,12 @@
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
 #include "strata/qwen4/cuda_gdn_bridge.hpp"
 #endif
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+#if !defined(STRATA_Q4_LLAMA_MOE_GRAPH) || !defined(STRATA_Q4_CUDA_GDN_CHAIN)
+#error "CUDA expert diagnostic requires MoE graph and CUDA GDN builds"
+#endif
+#include "strata/qwen4/cuda_expert_bridge.hpp"
+#endif
 #ifdef STRATA_Q4_LLAMA_STATE_GRAPH
 #ifndef STRATA_Q4_LLAMA_DOT
 #error "state graph requires GGML CPU dot diagnostic"
@@ -316,13 +322,16 @@ struct Forward {
     std::array<std::unique_ptr<CudaGdnLayer>,L> gpu_gdn;
     bool gpu_state_only=false,gpu_projections_only=false;
 #endif
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+    std::unique_ptr<CudaExpertCache> gpu_experts;
+#endif
     std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
     size_t pos=0;
     ForwardProfile profile;
     size_t head_threads;
     TrunkProjectionPool trunk_pool;
-    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1):w(weights),g(model),
+    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1,int expert_mib=-1):w(weights),g(model),
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
         cfg(hash_config(g)),hash(cfg),head_threads(threads),trunk_pool(trunk_threads) {
@@ -367,6 +376,12 @@ struct Forward {
 #else
         (void)force_cpu;
         for(size_t i=0;i<L;++i)if(i%4!=3)gdn[i]=std::make_unique<ForwardGdnState>();
+#endif
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+        if(!force_cpu&&expert_mib>=0)gpu_experts=std::make_unique<CudaExpertCache>(size_t(expert_mib));
+        std::cout<<"CUDA_EXPERT_MODE="<<(gpu_experts?(expert_mib?"CACHE":"STAGING"):"CPU")<<std::endl;
+#else
+        if(expert_mib!=-1)throw std::runtime_error("CUDA expert build required");
 #endif
     }
     Vec step(int32_t id,bool trace,Q4Trace& dump) {
@@ -481,12 +496,33 @@ struct Forward {
                 w.mat(p+"ffn_down_shexp.weight",F,N)};
             auto lookup=[&](size_t e){return MoeExpert{w.expert(p+"ffn_gate_exps.weight",N,F,e),
                 w.expert(p+"ffn_up_exps.weight",N,F,e),w.expert(p+"ffn_down_exps.weight",F,N,e)};};
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+            auto m=[&]{
+                if(gpu_experts){
+                    const auto router=w.mat(p+"ffn_gate_inp.weight",N,E);
+                    const auto shared_gate=w.mat(p+"ffn_gate_inp_shexp.weight",N,1);
+                    MoeResult r;r.route=moe_route_graph(router,f.mixed,8,scale,renorm);
+                    std::vector<CudaExpertView> batch;
+                    auto view=[](const DenseProjection& a){return CudaExpertMatrix{a.type,a.data,a.bytes,a.in,a.out};};
+                    for(auto id:r.route.ids){
+                        auto e=lookup(id);batch.push_back({unsigned(id),view(e.gate),view(e.up),view(e.down)});
+                    }
+                    auto outputs=gpu_experts->step(unsigned(i),batch,f.mixed,opt(g,"qwen4exp.swiglu_clamp_exp",i));
+                    for(auto& output:outputs){MoeExpertResult e;e.output=std::move(output);r.experts.push_back(std::move(e));}
+                    r.shared=moe_expert_graph(shared,f.mixed,opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+                    return moe_finish_graph(std::move(r),shared_gate,f.mixed,8);
+                }
+                return moe_forward_graph(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
+                    shared,lookup,f.mixed,8,scale,renorm,opt(g,"qwen4exp.swiglu_clamp_exp",i),opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+            }();
+#else
 #ifdef STRATA_Q4_LLAMA_MOE_GRAPH
             auto m=moe_forward_graph(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
 #else
             auto m=moe_forward(w.mat(p+"ffn_gate_inp.weight",N,E),w.mat(p+"ffn_gate_inp_shexp.weight",N,1),
 #endif
                 shared,lookup,f.mixed,8,scale,renorm,opt(g,"qwen4exp.swiglu_clamp_exp",i),opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+#endif
             dump.put(pos,"ffn_moe_probs"+suffix,m.route.probs);
             dump.put(pos,"ffn_moe_topk"+suffix,Vec(m.route.ids.begin(),m.route.ids.end()));
             dump.put(pos,"ffn_out"+suffix,m.output);
@@ -608,9 +644,24 @@ int main(int argc,char** argv) {
 #if !defined(STRATA_Q4_PERSISTENT_GRAPH_POOL) || !defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_CUDA_GDN_CHAIN)
         if(ephemeral||graph_mode!="0")throw std::runtime_error("persistent graph comparison requires CPU graph pool build");
 #endif
+        int expert_mib=-1;
+        const char* gdn_control=nullptr;
+        const char* staging_control=nullptr;
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+        if(const char* v=std::getenv("STRATA_Q4_EXPERT_CACHE_MIB")){
+            size_t end=0;long n=std::stol(v,&end);
+            if(end!=std::strlen(v)||n<0||n>2048)throw std::runtime_error("invalid expert budget");
+            expert_mib=int(n);
+        }
+        gdn_control=std::getenv("STRATA_Q4_PAIRED_GDN_OUTPUT");
+        staging_control=std::getenv("STRATA_Q4_PAIRED_STAGING_OUTPUT");
+        for(auto path:{gdn_control,staging_control})if(path&&(!*path||expert_mib<=0||paired||serial||copy||trunk_serial||ephemeral||
+                 std::string(path)==argv[2]||std::ifstream(path,std::ios::binary).good()))throw std::runtime_error("invalid expert control output");
+        if(gdn_control&&staging_control&&std::string(gdn_control)==staging_control)throw std::runtime_error("duplicate control output");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
             std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
@@ -625,7 +676,7 @@ int main(int argc,char** argv) {
             (void)borrow;
 #endif
             std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
-            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk);
+            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
             for(size_t i=0;i<ids.size();++i) {
@@ -638,6 +689,9 @@ int main(int argc,char** argv) {
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
             }
             f.profile.report(ids.size());
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+            if(f.gpu_experts)f.gpu_experts->report(ids.size());
+#endif
 #ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
             std::cout<<"GRAPH_POOL_TOTAL calls="<<graph_executor.calls<<" workspace_grows="<<graph_executor.grows
                      <<" workspace_bytes="<<graph_executor.workspace.size()*sizeof(std::max_align_t)<<std::endl;
@@ -659,7 +713,9 @@ int main(int argc,char** argv) {
         if(copy)run(copy,true,head_threads,false);
         if(trunk_serial)run(trunk_serial,true,head_threads,access=="BORROW",1);
         if(ephemeral)run(ephemeral,true,head_threads,access=="BORROW",trunk_threads,false);
-        run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1");
+        if(gdn_control)run(gdn_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",-1);
+        if(staging_control)run(staging_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",0);
+        run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
