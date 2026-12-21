@@ -27,7 +27,7 @@ public:
     std::vector<std::vector<float>> step(unsigned layer,const std::vector<CudaExpertView>& experts,
                                          const std::vector<float>& input,float clamp);
     // Allocate all dense shared experts and router weights in one arena.
-    void enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights);
+    void enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights,bool parallel=false);
     // The host needs only selected IDs to resolve its immutable expert weights.
     // The routing weights and input stay on the GPU until finish().
     CudaResidentMoeRoute route(unsigned layer,const std::vector<float>& input,float scale,float eps);
@@ -36,4 +36,5 @@ public:
     void report(size_t tokens)const;
 };
 }
+
 
