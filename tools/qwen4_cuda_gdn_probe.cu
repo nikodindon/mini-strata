@@ -1,6 +1,6 @@
-// First SM75 native GDN recurrent-state probe. CPU performs the input
-// convolution, normalization and beta/alpha preparation; CUDA owns the
-// recurrent matrix and gated output. Not a full forward or speed benchmark.
+// SM75 native GDN state probe. Default: CPU preparation and CUDA recurrence.
+// --full: CUDA preparation, convolution history, recurrence and gated output.
+// Both modes consume reference projections; neither is a complete layer.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/gated_delta.hpp"
 #include "strata/qwen4/dense_projection.hpp"
@@ -30,6 +30,44 @@ template<class T> struct Device {
     Device(const Device&)=delete;
     Device& operator=(const Device&)=delete;
 };
+
+__device__ float sigmoid_device(float x) {
+    if(x>=0) return 1.f/(1.f+expf(-x));
+    const float e=expf(x); return e/(1.f+e);
+}
+
+// Projected input: [QKV,Z,beta raw,alpha raw]. Packed recurrent input:
+// [Q,K,V,beta,gate,Z]. History is token-major, oldest first.
+__global__ void gdn_prepare_conv(float* history,const float* projected,
+                                 const float* conv,float* packed) {
+    const int c=blockIdx.x*blockDim.x+threadIdx.x;
+    if(c>=W::C)return;
+    float sum=0;
+    for(int t=0;t<W::K-1;++t)
+        sum=__fadd_rn(sum,__fmul_rn(history[t*W::C+c],conv[c*W::K+t]));
+    sum=__fadd_rn(sum,__fmul_rn(projected[c],conv[c*W::K+W::K-1]));
+    packed[c]=sum*sigmoid_device(sum);
+    for(int t=0;t<W::K-2;++t)history[t*W::C+c]=history[(t+1)*W::C+c];
+    history[(W::K-2)*W::C+c]=projected[c];
+    if(c<W::V)packed[W::C+2*W::HV+c]=projected[W::C+c];
+}
+__global__ void gdn_prepare_heads(float* packed,const float* projected,
+                                  const float* dt,const float* aa,float eps) {
+    const int h=blockIdx.x,j=threadIdx.x;
+    float* p=packed+h*W::D;
+    __shared__ float inv;
+    if(j==0){
+        double ss=0;
+        for(int i=0;i<W::D;++i)ss+=double(p[i])*double(p[i]);
+        inv=1.f/sqrtf(float(ss)+eps);
+        const float* ba=projected+W::C+W::V;
+        const float x=ba[W::HV+h]+dt[h];
+        packed[W::C+h]=sigmoid_device(ba[h]);
+        packed[W::C+W::HV+h]=aa[h]*(fmaxf(x,0.f)+log1pf(expf(-fabsf(x))));
+    }
+    __syncthreads();
+    p[j]*=inv;
+}
 
 // State layout on device: [head][key][value], transposed vs CPU [head][value][key].
 // One CTA per value head, each lane owns one value coordinate; accesses across
@@ -144,7 +182,9 @@ static Vec pack(const GdnResult& r,const Vec& qkvz){
 }
 int main(int argc,char** argv){
     try{
-        if(argc!=3)throw std::runtime_error("usage: q4-cuda-gdn MODEL llama.f32.trace");
+        const bool full=argc==4&&std::string(argv[3])=="--full";
+        if(argc!=3&&!full)throw std::runtime_error("usage: q4-cuda-gdn MODEL llama.f32.trace [--full]");
+        std::cout<<"MODE "<<(full?"CUDA_FULL_STATE":"CUDA_RECURRENT_CORE")<<'\n';
         cudaDeviceProp prop{};check(cudaGetDeviceProperties(&prop,0));
         check(cudaSetDevice(0));
         std::cout<<"DEVICE "<<prop.name<<" sm_"<<prop.major<<prop.minor<<'\n';
@@ -153,6 +193,7 @@ int main(int argc,char** argv){
         auto* arch=g.get("general.architecture");auto* eps=g.get("qwen4exp.attention.layer_norm_rms_epsilon");
         if(!arch||arch->s!="qwen4exp"||!eps)throw std::runtime_error("wrong model");
         Device<float> state(S),input(IN),norm(W::D),output(OUT);
+        Device<float> projected(IN),history((W::K-1)*W::C),conv(W::K*W::C),dt(W::HV),aa(W::HV);
         cudaEvent_t begin{},end{};check(cudaEventCreate(&begin));check(cudaEventCreate(&end));
         bool ok=true;
         for(unsigned layer:{0u,1u,10u}){
@@ -163,13 +204,28 @@ int main(int argc,char** argv){
             w.a=weight(g,p+"ssm_a",{W::HV});
             w.norm=weight(g,p+"ssm_norm.weight",{W::D});w.validate();
             check(cudaMemcpy(norm.p,w.norm.data(),W::D*4,cudaMemcpyHostToDevice));
-            check(cudaMemset(state.p,0,S*4));GdnState cpu;
-            Metric raw,post,ref,state_metric;double elapsed=0;
+            if(full){
+                check(cudaMemcpy(conv.p,w.conv.data(),W::K*W::C*4,cudaMemcpyHostToDevice));
+                check(cudaMemcpy(dt.p,w.dt.data(),W::HV*4,cudaMemcpyHostToDevice));
+                check(cudaMemcpy(aa.p,w.a.data(),W::HV*4,cudaMemcpyHostToDevice));
+            }
+            auto reset=[&](){
+                check(cudaMemset(state.p,0,S*4));
+                if(full)check(cudaMemset(history.p,0,(W::K-1)*W::C*4));
+            };
+            reset();GdnState cpu;
+            Metric raw,post,ref,state_metric,qk_metric,v_metric,ba_metric,z_metric;double elapsed=0;
             std::vector<Vec> prefix_inputs,prefix_outputs;
-            Vec actual(OUT),matrix(S);
+            Vec actual(OUT),matrix(S),prepared(IN),hist((W::K-1)*W::C);
             auto run=[&](const Vec& x,bool time){
-                check(cudaMemcpy(input.p,x.data(),IN*4,cudaMemcpyHostToDevice));
+                check(cudaMemcpy(full?projected.p:input.p,x.data(),IN*4,cudaMemcpyHostToDevice));
                 if(time)check(cudaEventRecord(begin));
+                if(full){
+                    gdn_prepare_conv<<<(W::C+255)/256,256>>>(history.p,projected.p,conv.p,input.p);
+                    check(cudaGetLastError());
+                    gdn_prepare_heads<<<2*W::HK,W::D>>>(input.p,projected.p,dt.p,aa.p,w.eps);
+                    check(cudaGetLastError());
+                }
                 gdn_step<<<W::HV,W::D>>>(state.p,input.p,norm.p,w.eps,output.p);
                 check(cudaGetLastError());
                 if(time){check(cudaEventRecord(end));check(cudaEventSynchronize(end));float ms=0;check(cudaEventElapsedTime(&ms,begin,end));elapsed+=ms;}
@@ -178,7 +234,18 @@ int main(int argc,char** argv){
             };
             for(unsigned pos=0;pos<steps;++pos){
                 auto& r=refs.at({pos,layer});auto expected=cpu.step(w,r.qkvz,r.ba);
-                auto x=pack(expected,r.qkvz);run(x,true);
+                auto packed=pack(expected,r.qkvz);
+                Vec x=full?r.qkvz:packed;
+                if(full)x.insert(x.end(),r.ba.begin(),r.ba.end());
+                if(x.size()!=IN)throw std::runtime_error("input geometry");
+                run(x,true);
+                if(full){
+                    check(cudaMemcpy(prepared.data(),input.p,IN*4,cudaMemcpyDeviceToHost));
+                    for(size_t j=0;j<IN;++j){
+                        auto& m=j<2*W::Q?qk_metric:j<W::C?v_metric:j<W::C+2*W::HV?ba_metric:z_metric;
+                        m.add(prepared[j],packed[j]);
+                    }
+                }
                 for(size_t j=0;j<W::V;++j){
                     raw.add(actual[j],expected.output[j]);
                     post.add(actual[W::V+j],expected.gated[j]);
@@ -194,7 +261,17 @@ int main(int argc,char** argv){
             ok=post.report("gated vs scalar")&&ok;
             ok=ref.report("gated vs llama trace")&&ok;
             ok=state_metric.report("final state vs scalar")&&ok;
-            check(cudaMemset(state.p,0,S*4));bool replay=true;
+            if(full){
+                ok=qk_metric.report("prepared QK vs scalar")&&ok;
+                ok=v_metric.report("prepared V vs scalar")&&ok;
+                ok=ba_metric.report("prepared beta/gate vs scalar")&&ok;
+                ok=z_metric.report("bypass Z vs scalar")&&ok;
+                check(cudaMemcpy(hist.data(),history.p,hist.size()*4,cudaMemcpyDeviceToHost));
+                const bool history_ok=std::memcmp(hist.data(),cpu.history.data(),hist.size()*4)==0;
+                std::cout<<"CONV HISTORY BIT EXACT "<<(history_ok?"PASS":"FAIL")<<'\n';
+                ok=ok&&history_ok;
+            }
+            reset();bool replay=true;
             for(size_t i=0;i<prefix_inputs.size();++i){
                 run(prefix_inputs[i],false);
                 replay=replay&&std::memcmp(actual.data(),prefix_outputs[i].data(),OUT*4)==0;
@@ -202,7 +279,7 @@ int main(int argc,char** argv){
             std::cout<<"GPU RESET REPLAY "<<(replay?"PASS":"FAIL")<<'\n';ok=ok&&replay;
         }
         check(cudaEventDestroy(begin));check(cudaEventDestroy(end));
-        std::cout<<"QWEN4 CUDA GDN RECURRENT CORE: "<<(ok?"PASS":"FAIL")<<'\n';
+        std::cout<<(full?"QWEN4 CUDA GDN FULL STATE PATH: ":"QWEN4 CUDA GDN RECURRENT CORE: ")<<(ok?"PASS":"FAIL")<<'\n';
         return ok?0:1;
     }catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
