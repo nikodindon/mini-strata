@@ -137,6 +137,35 @@ std::vector<float> CudaGdnLayer::step_state(const std::vector<float>& q,const st
     d.run_state();
     return read(d.recurrent.p+W::V,W::V);
 }
+struct CudaHeadProjection::Impl {
+    static constexpr int V=248320;
+    static CudaGdnMatrixView checked(CudaGdnMatrixView m){
+        if(m.type!=8||m.in!=N||m.out!=V||m.bytes!=size_t(V)*N/32*34)
+            throw std::runtime_error("expected original Q8_0 output head");
+        size_t free=0,total=0;
+        check(cudaMemGetInfo(&free,&total));
+        constexpr size_t scratch=N*sizeof(float)+N/32*34+size_t(V)*sizeof(float);
+        if(free<m.bytes+scratch+(size_t(256)<<20))
+            throw std::runtime_error("GPU output head leaves less than 256 MiB CUDA reserve");
+        return m;
+    }
+    Matrix matrix;
+    Device<float> dx,dy;
+    Device<uint8_t> scratch;
+    explicit Impl(CudaGdnMatrixView m):matrix(checked(m),N,V),
+        dx(N),dy(V),scratch(matrix.pack_bytes){
+        std::cout<<"CUDA_HEAD_RESIDENT bytes="<<m.bytes<<" type="<<m.type<<std::endl;
+        cuda_gdn_report_memory();
+    }
+};
+CudaHeadProjection::CudaHeadProjection(CudaGdnMatrixView m):p(std::make_unique<Impl>(m)){}
+CudaHeadProjection::~CudaHeadProjection()=default;
+std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
+    if(input.size()!=N)throw std::runtime_error("invalid GPU head input");
+    upload(p->dx,input);
+    p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
+    return read(p->dy.p,Impl::V);
+}
 void cuda_gdn_report_memory(){
     size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
     std::cout<<"CUDA_MEMORY free_mib="<<(free>>20)<<" total_mib="<<(total>>20)<<std::endl;
