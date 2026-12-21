@@ -268,6 +268,12 @@ Desktop hybrid run `hybrid-gdn.1xdkJ8` at `1b252fb1`: all 30 recurrent layers al
 python3 tools/qwen4_summarize_hybrid_gdn.py benchmarks/qwen4/hybrid-gdn.1xdkJ8 benchmarks/qwen4/text128.I2miJt
 ```
 
+Real hybrid trace summary recovered: residual coverage 5120/5120, last layer mean NRMSE 0.18406823 and max 0.63613198; worst residual NRMSE 0.68031299 at position 32 layer 37. Expert overlap 38191/40960. Layer 0 route overlap 1024/1024, residual maximum NRMSE 0.004675983; layer 1 overlap 1022/1024, NRMSE max 0.0086426214; layer 2 overlap 1018/1024, NRMSE max 0.036121623. Pos 1 first residual NRMSE >1e-4 at layer 0 with first route change at layer 5; pos 0 first >1e-4 at layer 7 with first route change at layer 19. These measurements establish drift propagation but do not identify its precise cause. Next: use stage-level trace comparisons on layers 0,1,2,3,7 before changing kernel arithmetic. The selective trace reader and metrics were checked on a synthetic fixture including truncated-record rejection; real run pending.
+
+```sh
+python3 tools/qwen4_locate_hybrid_drift.py benchmarks/qwen4/hybrid-gdn.1xdkJ8 benchmarks/qwen4/text128.I2miJt
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
