@@ -339,6 +339,14 @@ Next opt-in `STRATA_Q4_TRUNK_THREADS=6`: persistent parked worker pool splits di
 bash tools/qwen4_profile_trunk.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
 ```
 
+Desktop trunk pool pair `benchmarks/qwen4/trunk-profile.pAtGMg`: 32 real tokens, six head threads and BORROW in both. Serial trunk 11.7392 s (2.72592 t/s), six workers 9.55825 s (3.34789 t/s), +22.8% throughput; pool coverage 2624 calls / 25,898,778,624 bytes of weight matrices processed. Both modes bit-exact vs each other and llama.cpp (7,946,240 logits). GDN 5.27521 -> 3.84214 s, QSA 1.17167 -> 0.844399 s, PLE 0.105277 -> 0.0538011 s. Parallel profile: GDN 40.20%, MoE 28.46%, HC attention 5.81%, HC FFN 8.65%, QSA 8.83%, head logits 5.39%. Fixed execution order and timing of diagnostic stages only.
+
+Next opt-in persistent GGML graph executor: compile with `STRATA_Q4_PERSISTENT_GRAPH_POOL` and select `STRATA_Q4_GRAPH_POOL=1`. Reuses one six-thread GGML CPU pool and aligned, grow-only graph-plan workspace for sequential graphs, including HC/MoE, GDN and QSA; polling disabled to avoid competing with trunk row workers. Same operation graph and numerical kernels; no default change. Paired script enables BORROW, six head threads and same trunk workers for both runs; strict prefix comparisons and actual persistent graph call coverage. Mock GGML API lifecycle, buffer growth and legacy fallback plus Bash syntax checked. Actual API compatibility/build, numerical parity and speed on desktop pending.
+
+```sh
+bash tools/qwen4_profile_graph.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
