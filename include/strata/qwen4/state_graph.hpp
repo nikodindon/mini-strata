@@ -50,7 +50,7 @@ public:
         auto* graph=ggml_new_graph(c);
         ggml_build_forward_expand(graph,gated);
         ggml_build_forward_expand(graph,next);
-        if(ggml_graph_compute_with_ctx(c,graph,6)!=GGML_STATUS_SUCCESS)
+        if(compute_graph(c,graph)!=GGML_STATUS_SUCCESS)
             throw std::runtime_error("GDN graph compute failed");
         GdnResult r;r.conv=get(raw);r.activated=get(act);r.q=get(q);r.k=get(k);r.v=get(v);
         r.beta=get(beta);r.gate=get(gate);r.output=get(output);r.gated=get(gated);
