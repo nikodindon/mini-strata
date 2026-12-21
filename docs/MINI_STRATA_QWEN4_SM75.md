@@ -310,7 +310,16 @@ Complementary isolation `PROJECTIONS_ONLY`: all three GDN projections run on CUD
 STRATA_Q4_CUDA_GDN_MODE=PROJECTIONS_ONLY bash tools/qwen4_probe_hybrid_gdn.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
 ```
 
+Desktop PROJECTIONS_ONLY run `benchmarks/qwen4/projection-only-gdn.k5JsAD`: 30 GPU projection layers with CPU GDN state, Q8 HC; 128 tokens complete. Free VRAM 3478 -> 2822 MiB (656 MiB delta), forward 151.642 s (0.8441 tok/s, tracing included, load excluded). Top1 117/128, top10 1105/1280, KL mean 0.062611117/max 0.744909 (pos 49), min cosine 0.76525264; residual coverage 5120/5120, last-layer mean NRMSE 0.2011548, worst 0.78090072 at pos 20 layer 32; router overlap 37881/40960. Layer 0 HC is exact, QKVZ max NRMSE 1.1903e-7, beta/alpha 6.21824e-8, gated 2.86632e-7, output projection 0.00035805, HC FFN 0.00485977. Both split modes demonstrate divergence when only one GDN part is moved to CUDA. FULL has best mean KL and speed among these three GPU diagnostics, STATE_ONLY best top1 and memory; no GPU quality certification. Preserve all diagnostic modes; use the exact CPU path as optimization control.
+
 ## Gate 3 — optimization
+
+Initial opt-in CPU vocabulary-head row parallelism: independent contiguous row shards, original activation pack and GGML vec-dot unchanged within each worker; concatenate in vocabulary order. Default remains serial. `STRATA_Q4_PROFILE=1` times embedding, PLE, HC, GDN, QSA, MoE, residual and output head separately. Paired wrapper runs serial then parallel on identical IDs, one resident load, fresh states, trace disabled for both. Strict byte comparison of both logits to each other and the matching prefix of the 128-token CPU oracle; any mismatch fails. 32/64/128 token options. Synthetic row-shard partition and profile helper compiled/tested with a mock projection, Bash syntax passed; actual desktop compilation, bit-exactness and speedup pending. Thread start costs and warm-cache/order effects are included; not yet a production speed benchmark.
+
+```sh
+bash tools/qwen4_profile_head.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
+```
+
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
 
