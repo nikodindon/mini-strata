@@ -30,6 +30,17 @@ public:
     // CPU projections on both sides; only the convolution/recurrent state is CUDA.
     std::vector<float> step_state(const std::vector<float>& qkvz,const std::vector<float>& beta_alpha);
 };
+// Standalone resident output projection, reuses the qualified dense DP4A path.
+class CudaHeadProjection {
+    struct Impl;
+    std::unique_ptr<Impl> p;
+public:
+    explicit CudaHeadProjection(CudaGdnMatrixView);
+    ~CudaHeadProjection();
+    CudaHeadProjection(const CudaHeadProjection&)=delete;
+    CudaHeadProjection& operator=(const CudaHeadProjection&)=delete;
+    std::vector<float> step(const std::vector<float>& input);
+};
 void cuda_gdn_initialize();
 void cuda_gdn_report_memory();
 }
