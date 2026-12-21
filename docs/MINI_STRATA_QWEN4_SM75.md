@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B on SM75 — development track
 
-**Status: bring-up, no Qwen4 inference qualified.** This branch starts from Ornith V6 RC (295cb41dc12659780cad93565e504d1988d3d893). The existing `experimental/hybrid-kv` branch is preserved. No Q36 guard is bypassed and no assumption is made that a Qwen4 name implies the existing `qwen4exp` (Flash-Next) layout.
+**Status: bring-up; three-token CPU reference diagnostic is bit-exact for logits. Native CUDA inference and serving are not qualified.** This branch starts from Ornith V6 RC (295cb41dc12659780cad93565e504d1988d3d893). The existing `experimental/hybrid-kv` branch is preserved. No Q36 guard is bypassed and no assumption is made that a Qwen4 name implies the existing `qwen4exp` (Flash-Next) layout.
 
 ## Target
 - GTX 1650 SUPER, 4 GiB VRAM, SM75, Ryzen 1600 AF, 32 GiB system memory, Linux.
@@ -170,6 +170,20 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -I"$LLAMA/ggml/include" \\
 /tmp/q4-gdn "$MODEL"
 ```
 
+### Full-forward CPU diagnostic milestone (2026-12-21)
+
+On the GTX 1650 SUPER desktop, the CPU diagnostic at commit `a4d0975fb` used eagerly resident IQ2_M trunk weights (25,025,610,240 bytes), MTP skipped, one token per step, GGML CPU dot and diagnostic HC/GDN/PLE/MoE/QSA graphs. For forced input IDs 42, 17, 1024, the reference llama.cpp CPU forward and this independently assembled forward produced 744,960 identical F32 logits (raw file comparison PASS), top-1 agreement 3/3, top-10 overlap 10/10 at each position, zero RMSE, zero KL. All 120 layer-position residual comparisons had zero NRMSE.
+
+The QSA replay matrix tested layers 3, 7 and 11 at three positions: alignments 16, 32, 64, 128 and 256 yielded exact sampled pre-gate, gated and projected activations with both softmax variants; no padding did not. The full-forward diagnostic now uses masked padding to 256 slots and fused softmax, matching the reference's cache geometry convention. Padding is not extra logical history.
+
+This is a short-context diagnostic baseline, not a native CUDA or scalar-path certification. It does not validate sparse QSA selection, long context, multi-token prefill, reset/reuse, or free-running generation. Run the new strict 32-token gate (known prefix plus varied/repeated IDs and the audited PLE EOS ID) before optimizing:
+
+```sh
+bash tools/qwen4_qualify_cpu.sh "$MODEL" /mnt/data/sda1/llama.cpp2
+```
+
+The two processes load weights sequentially to avoid simultaneously holding two models in RAM. The gate checks finite full logits, exact byte equality, and all 1,280 residual records (8192 floats per layer-position). It saves the token list, revisions, logs and binary traces in a fresh benchmark directory. Expect two full model loads and substantial local trace files. The 32-token gate is pending execution on the reference desktop.
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
@@ -199,7 +213,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [ ] Real GDN recurrent-core parity across chunk boundaries.
 - [ ] Native GDN input/output projections (Q4_K, Q5_K, Q6_K, Q8_0 and F32).
 - [ ] Integrate resident weight ownership with forward engine.
-- [ ] Correct short-context inference vs llama.cpp.
+- [x] Three-token CPU diagnostic: full logits bit-exact against llama.cpp, all 120 residual comparisons numerically exact.
+- [ ] Strict 32-token CPU reference gate and subsequent real-text / longer-sequence qualification.
 - [ ] SM75 expert/cache optimization.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
