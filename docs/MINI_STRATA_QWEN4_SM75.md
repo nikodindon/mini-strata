@@ -442,6 +442,71 @@ Next opt-in router optimization: preserve original F32 router matvec, serial FP6
 bash tools/qwen4_profile_cuda_router.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024
 ```
 
+### SM75 decode audit — 2026-12-21
+
+**First experiment: time and replace the CPU residual graph behind an opt-in switch.** Then measure a device-resident HC path and compare expert placement policies independently. Keep the existing CUDA router pair as a control. This is a plan based on supplied logs and source inspection at `fc1f7aa03`. No new GPU runs or kernel changes.
+
+#### Ornith 1.5 35B IQ3_XXS reference
+
+GTX 1650 SUPER 4 GiB, Ryzen 5 1600 AF, 32 GiB. User's 17 December expert-capacity sweep, `configs/hybrid-sm75.sh`, 128 resident KV pages, chunk 512, hybrid rows 8, five pool workers, MTP and CUDA Graphs off. The allocated limit was 262144. The benchmark actually processed 512 prompt tokens followed by 128 generation steps. The [Q36 benchmark](../src/qwen35/q36_engine.cu) includes greedy selection. No forced IDs in the command.
+
+| Slots per layer, prompt → decode | PP512 tok/s | TG128 tok/s | Median TG | GPU share of hybrid entries |
+|---|---|---|---:|---:|
+| 17 → 26 | 132.6 / 132.2 / 132.1 | 40.1 / 32.9 / 33.6 | 33.6 | 50.9% |
+| 18 → 27 | 132.1 / 131.0 / 131.0 | 31.6 / 34.8 / 35.4 | 34.8 | 46.0% |
+| 19 → 28 | 131.2 / 131.1 / 131.0 | 28.5 / 39.5 / 33.3 | 33.3 | 50.1% |
+| 20 | allocation failed, 1244 MiB required and 1243 free | — | — | — |
+
+The three successful settings reclaimed 414.84 MiB each. Keep 40.1 as the peak and 34.8 as the best observed three-run median. Three repetitions cannot establish the optimal slot count. More GPU hits alone did not predict the best median. For actual longer prompts see the [separate GQA series](../benchmarks/reports/v5.3e-gqa.md).
+
+#### Branches reviewed
+
+All 18 `experimental/` tips are ancestors of or equal to `hybrid-kv` (295cb41dc), 191 commits behind this review. Two names point to 1004ac36c. The independent `main` (2b9bdd1af) contains the roadmap and research history. The executable Qwen4 work lives on `dev/qwen4-sm75`. No branch merge is needed.
+
+| Experimental branches | What to reuse |
+|---|---|
+| pascal-iq2-mmq, turing-dp4a | Quantized matrix work for batched prefill. Measure single-row decode separately. |
+| adaptive-cache-v2, layer-aware-cache | Forced IDs, per-layer cost, replacement limits and hysteresis. Rank by time saved per byte. |
+| phase-aware-vram, unified-expert-arena, dynamic-staging-reclaim, multi-region-reclaim, activation-tail-reclaim | Separate prompt and decode lifetimes. Only lend scratch after proving the last reader has finished. The 414.84 MiB figure belongs to Q36. |
+| adaptive-kv-cache, kv-expert-fusion, attention-optimization, gqa-fused | Revisit KV formats and grouped reads after validating Qwen4 attention semantics. |
+| tiled-prefill, compact-attention-scratch, windowed-split-k, paged-kv, hybrid-kv | Bound scratch and move cold pages for longer contexts. Current QSA diagnostic caps positions at 128. |
+
+Q36 submits GPU work and runs `moe_hybrid_cpu` for missing experts on small batches, then merges result rows in slot order. Qwen4 has 30 GDN and 10 QSA layers, four residual streams and a 10.729 GiB PLE table accessed by row. Keep that table in RAM for now. PLE accounts for 2.08 ms/token here. The [Qwen4 bridge](../tools/qwen4_cuda_expert_bridge.cu) reads back selected IDs, uploads gate/up/down on each miss on stream 0, executes all eight routed experts on GPU, then runs the shared branch and reads back the result. Moving misses to CPU would require compatible quantized dots, clamps and ordered reduction. A Q36 cache setting alone cannot enable this.
+
+#### Qwen4 IQ2_M paired run
+
+User's 21 December `cuda-router-profile.ZJpwNX`, 128 fixed IDs, 1024 MiB expert cache, [paired script](../tools/qwen4_profile_cuda_router.sh). Serial ran first. Repeat in both orders before attributing the full gain to the kernel.
+
+| Metric | Serial | Warp parallel |
+|---|---:|---:|
+| Sum of profiled stages, seconds | 12.2406 | 10.4010 |
+| Profiled positions/s | 10.457 | 12.3065 |
+| Sum of TOKEN seconds | 13.6263 | 11.7572 |
+| Positions/s from TOKEN durations | 9.394 | 10.887 |
+| Route ms/position | 15.90 | 1.76 |
+| Finish ms/position | 28.75 | 28.81 |
+
+The [probe](../tools/qwen4_forward_probe.cpp) ends stage timing after logits. TOKEN also covers step teardown, writing 248320 floats and argmax. The parallel gap is 10.60 ms/position. Isolate those costs before assigning the gap to I/O. Neither rate measures free generation. Both runs had 25709 hits out of 40960 (62.77%), 15251 misses, 14344 evictions and 122.7 MiB uploaded per position. Finish includes computation and synchronization. Transfer time was not isolated.
+
+Full serial and parallel logits matched byte for byte. Against llama.cpp the parallel run matched top-1 at 114/128 positions and 1090/1280 top-10 entries, mean KL 0.07910. Keep the CPU oracle and diagnose the first divergence before release.
+
+#### Time budget and experiment order
+
+Parallel stages total 81.26 ms/position. MoE takes 31.01, leaving 50.25 ms even with a hypothetical zero-cost MoE, or 19.90 positions/s. HC attention, HC FFN and residual together take 24.60 ms. These buckets also include CPU work and checks. Even eliminating both groups leaves about 25.64 ms before selection. Improving GDN (13.03), logits (6.77) or another stage is necessary to cross 40 on this workload.
+
+| Target tok/s | Total ms/token | Reduction from profiled stages alone, ms |
+|---:|---:|---:|
+| 22 | 45.45 | 35.80 |
+| 34 | 29.41 | 51.85 |
+| 34.8 | 28.74 | 52.52 |
+| 40 | 25.00 | 56.26 |
+| 40.1 | 24.94 | 56.32 |
+
+1. Split timing for both combines, HC mix, finite checks, step teardown, output writes and argmax. Compare the current [GGML combine](../include/strata/qwen4/hc_graph.hpp) with the existing native CPU combine independently of the mixer. The current build creates 80 graph contexts per position. Check all 80 residuals per position and full logits against the unchanged GPU path. Locate any first differing value.
+2. Keep the 8192-float residual and injection factors on GPU across combines and mixers. Preserve the layer 1 PLE boundary. Track host round trips and synchronize only at required dependencies. Measure GDN and QSA boundaries separately.
+3. Replay the same routes. Compare existing uploads, CPU misses overlapping GPU hits, and a capped CPU share with selective uploads. Start with fixed placement, then test promotion. Use separate scratch and completion events before slot reuse. Record CPU wait, copy time, GPU time, overlap, per-layer misses, bytes, VRAM and page faults. Keep the fastest correct wall time even if its hit rate is lower.
+4. Measure device argmax with deterministic ties separately from full-logit validation. Check greedy IDs, reset and replay. Run at least five timed repetitions after warm-up, alternate order, report median and p95 latency. Compare to the reported llama.cpp 20–22 tok/s with the same model, IDs, context, KV types, sampler and output policy. Record both commits and clocks. Use a short shared test first, then PP512/TG128 only after lifting the QSA limit. Keep 128K/262K qualification separate.
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
