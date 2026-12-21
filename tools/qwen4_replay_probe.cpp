@@ -429,6 +429,39 @@ static void hc_boundary_probe(const GgufFile& g,const Trace& ref,const Trace& na
         packing("HC FFN up output-only",fu,out_only.low,rf.low);
         packing("HC FFN down residual-only",fd,residual_only.norm,rf.norm);
         packing("HC FFN up residual-only",fu,residual_only.low,rf.low);
+        // Experimental precision policy: decode the *same* Q8 weight rows
+        // into F32 and let the GGML F32 matmul consume F32 activations.
+        // This is a local sensitivity experiment, not a change to forward.
+        auto dequant=[](const DenseProjection& m) {
+            if(m.type!=8)throw std::runtime_error("expected Q8_0 HC matrix");
+            const size_t stride=m.validate();
+            Vec values(m.in*m.out);
+            for(size_t row=0;row<m.out;++row)
+                decode_dense_row(m.type,m.data+row*stride,stride,values.data()+row*m.in,m.in);
+            return values;
+        };
+        const Vec dw=dequant(fd),uw=dequant(fu);
+        auto as_f32=[](const DenseProjection& m,const Vec& v) {
+            return DenseProjection{0,reinterpret_cast<const uint8_t*>(v.data()),v.size()*sizeof(float),m.in,m.out};
+        };
+        const auto df=as_f32(fd,dw),uf=as_f32(fu,uw);
+        for(unsigned mode=1;mode<=3;++mode) {
+            const auto& d=(mode&1)?df:fd;
+            const auto& u=(mode&2)?uf:fu;
+            const char* label=mode==1?"DOWN_F32":mode==2?"UP_F32":"BOTH_F32";
+            std::cout<<"  PRECISION POLICY "<<label<<'\n';
+            const auto a=mix(rmid,fg,d,u),b=mix(nmid,fg,d,u);
+            compare("policy down native vs ref",b.projected,a.projected);
+            compare("policy low native vs ref",b.low,a.low);
+            packing("policy HC FFN down",d,b.norm,a.norm);
+            packing("policy HC FFN up",u,b.low,a.low);
+            compare("policy up native vs ref",b.gate,a.gate);
+            compare("policy mixed native vs ref",b.mixed,a.mixed);
+            compare("policy CPU mixed vs original CPU Q8",a.mixed,rf.mixed);
+            compare("policy native mixed vs original native Q8",b.mixed,nf.mixed);
+            compare("policy native mixed vs original CPU Q8",b.mixed,rf.mixed);
+            compare("policy inject native vs ref",Vec(b.inject.begin(),b.inject.end()),Vec(a.inject.begin(),a.inject.end()));
+        }
     }
     std::cout<<"HC TRACE RECONSTRUCTION BIT EXACT "<<matches<<"/"<<cases<<'\n';
     std::cout<<"HC BOUNDARY COMPLETE (diagnostic, not a forward parity gate)\n";
