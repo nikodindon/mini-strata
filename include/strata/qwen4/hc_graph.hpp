@@ -4,6 +4,7 @@
 #include "hyper_connection.hpp"
 #include <memory>
 #include <cstdint>
+#include <cstddef>
 namespace strata::qwen4 {
 namespace hc_graph_detail {
 struct Context {
@@ -55,9 +56,46 @@ inline std::vector<float> get(const ggml_tensor* t){
     if(t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t))throw std::runtime_error("HC graph output shape");
     auto* p=static_cast<const float*>(t->data);return {p,p+ggml_nelements(t)};
 }
+// Opt-in executable-local graph pool; one graph at a time on the caller.
+// The legacy helper still owns its temporary threadpool when disabled.
+#ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
+struct GraphExecutor;
+inline thread_local GraphExecutor* active_graph_executor=nullptr;
+struct GraphExecutor {
+    std::unique_ptr<ggml_threadpool,decltype(&ggml_threadpool_free)> pool{nullptr,&ggml_threadpool_free};
+    std::vector<std::max_align_t> workspace;
+    uint64_t calls=0,grows=0;
+    explicit GraphExecutor(bool enable){
+        if(!enable)return;
+        if(active_graph_executor)throw std::logic_error("nested graph executor");
+        auto params=ggml_threadpool_params_default(6);
+        params.poll=0; // parked workers, not busy-spinning during trunk matvecs
+        pool.reset(ggml_threadpool_new(&params));
+        if(!pool)throw std::runtime_error("GGML graph threadpool allocation failed");
+        active_graph_executor=this;
+    }
+    ~GraphExecutor(){if(active_graph_executor==this)active_graph_executor=nullptr;}
+    GraphExecutor(const GraphExecutor&)=delete;
+    GraphExecutor& operator=(const GraphExecutor&)=delete;
+    ggml_status compute(ggml_cgraph* graph){
+        auto plan=ggml_graph_plan(graph,6,pool.get());
+        const size_t units=plan.work_size/sizeof(std::max_align_t)+(plan.work_size%sizeof(std::max_align_t)!=0);
+        if(units>workspace.size()){workspace.resize(units);++grows;}
+        plan.work_data=plan.work_size?reinterpret_cast<uint8_t*>(workspace.data()):nullptr;
+        ++calls;
+        return ggml_graph_compute(graph,&plan);
+    }
+};
+#endif
+inline ggml_status compute_graph(ggml_context* c,ggml_cgraph* g){
+#ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
+    if(active_graph_executor)return active_graph_executor->compute(g);
+#endif
+    return ggml_graph_compute_with_ctx(c,g,6);
+}
 inline void compute(ggml_context* c,ggml_tensor* x){
     auto* g=ggml_new_graph(c);ggml_build_forward_expand(g,x);
-    if(ggml_graph_compute_with_ctx(c,g,6)!=GGML_STATUS_SUCCESS)throw std::runtime_error("HC graph compute failed");
+    if(compute_graph(c,g)!=GGML_STATUS_SUCCESS)throw std::runtime_error("HC graph compute failed");
 }
 }
 inline HcMix hc_mix_graph(const std::vector<float>& x,const std::vector<float>& gamma,
