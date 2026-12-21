@@ -331,6 +331,14 @@ Next optimization: `STRATA_Q4_WEIGHT_ACCESS=BORROW` uses aligned immutable resid
 bash tools/qwen4_profile_weights.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
 ```
 
+Desktop weight profile `benchmarks/qwen4/weight-profile.SZpGbA`: 32 real tokens, six head threads both runs. COPY 34.1489 s (0.937071 t/s), BORROW 11.2147 s (2.85341 t/s), 3.045x speedup; coverage 42304 tensors, 29,698,818,048 bytes copied vs borrowed, zero copy fallback. Both modes bit-exact against each other and llama.cpp (7,946,240 logits). MoE 16.7357 -> 2.80641 s, HC attention 4.71578 -> 0.547399 s, HC FFN 4.93568 -> 0.803467 s. GDN now 5.11158 s (45.58% of total), MoE 25.02%, QSA 10.11%. These times are sequential diagnostic stages, not production throughput. COPY remains default; use BORROW explicitly in next CPU optimization trials.
+
+Next opt-in `STRATA_Q4_TRUNK_THREADS=6`: persistent parked worker pool splits direct CPU trunk projections into independent contiguous output-row ranges, for matrices >=1 MiB and >=1024 rows. Same dot/activation pack per shard, concatenated in row order. No change to GDN graph recurrence, MoE or HC operations. Both paired runs use six output-head threads and BORROW, with one resident load, fresh states, no trace. Coverage and bit-exact checks against the same CPU oracle. Synthetic projection partition, repeat dispatch, small fallback, exception recovery and Bash syntax tested; full GGML build and desktop proof pending. Serial remains default.
+
+```sh
+bash tools/qwen4_profile_trunk.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
