@@ -347,6 +347,14 @@ Next opt-in persistent GGML graph executor: compile with `STRATA_Q4_PERSISTENT_G
 bash tools/qwen4_profile_graph.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
 ```
 
+Desktop graph pool pair `benchmarks/qwen4/graph-profile.OI4rcd`: 32 real tokens, six head/trunk workers and BORROW both runs. Ephemeral 10.2076 s (3.13492 t/s); persistent 10.1865 s (3.1414 t/s), +0.21% throughput. 21,536 graph calls, 2 workspace grows, 3,148,544 bytes reusable workspace. All three bit-exact checks PASS (7,946,240 logits); no meaningful speedup established. Keep persistent optional, use ephemeral for subsequent comparison.
+
+Next optimized paired CPU/CUDA diagnostic: allow CPU-only graph BORROW and trunk row workers in the CUDA-enabled runner; same settings for the forced CPU run and hybrid run. Q8, six head/trunk workers, ephemeral graph pool, trace off, 128 real token IDs, one load. Exact CPU vs llama logits required; hybrid compare reports top1/top10/KL/cosine, not a pass threshold. FULL default, split modes selectable (1..30 CUDA GDN layers). Existing diagnostic defaults unchanged. Shell syntax and summary parsing tested against a synthetic 128-row log; actual desktop compilation and matched performance/quality pending.
+
+```sh
+STRATA_Q4_CUDA_GDN_MODE=FULL bash tools/qwen4_profile_hybrid.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
