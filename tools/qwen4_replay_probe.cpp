@@ -250,7 +250,7 @@ static void ple_conv_probe(const GgufFile& g,const Trace& t) {
             raw[3][j]=fa;raw[4][j]=fb;raw[5][j]=float(da);raw[6][j]=float(db);
         }
         // Equivalent per-channel matrix shape to the current im2col path.
-        auto* dot=ggml_mul_mat(c,f32(c,weights,P::K,1,P::C),f32(c,taps,P::K,1,P::C));
+        auto* dot=ggml_mul_mat(c,state_graph_detail::tensor(c,weights,P::K,1,P::C),state_graph_detail::tensor(c,taps,P::K,1,P::C));
         compute(c,dot);raw[7]=get(dot);
         std::cout<<"PLE CONV STEP "<<pos<<'\n';
         for(size_t i=0;i<M;++i) {
