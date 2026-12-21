@@ -8,6 +8,13 @@ namespace strata::qwen4 {
 // Independent from GGML and CUDA headers.
 struct CudaExpertMatrix {uint32_t type;const uint8_t* data;size_t bytes,in,out;};
 struct CudaExpertView {unsigned id;CudaExpertMatrix gate,up,down;};
+struct CudaResidentMoeWeights {
+    CudaExpertMatrix router,shared_gate,gate,up,down;
+};
+struct CudaResidentMoeRoute {
+    std::array<unsigned,8> ids{};
+    std::vector<float> probs;
+};
 class CudaExpertCache {
     struct Impl;
     std::unique_ptr<Impl> p;
@@ -19,6 +26,14 @@ public:
     CudaExpertCache& operator=(const CudaExpertCache&)=delete;
     std::vector<std::vector<float>> step(unsigned layer,const std::vector<CudaExpertView>& experts,
                                          const std::vector<float>& input,float clamp);
+    // Allocate all dense shared experts and router weights in one arena.
+    void enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights);
+    // The host needs only selected IDs to resolve its immutable expert weights.
+    // The routing weights and input stay on the GPU until finish().
+    CudaResidentMoeRoute route(unsigned layer,const std::vector<float>& input,float scale,float eps);
+    std::vector<float> finish(unsigned layer,const std::vector<CudaExpertView>& experts,
+                              float clamp,float shared_clamp);
     void report(size_t tokens)const;
 };
 }
+
