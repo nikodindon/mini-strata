@@ -418,6 +418,14 @@ Next resident GPU trunk HC: 80 mixers, original Q8_0 down/inject (8192 x 260) an
 bash tools/qwen4_profile_cuda_hc.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1536
 ```
 
+Desktop HC experiment `cuda-hc-profile.XHLjOd` (ae47bb68): both paths replayed 128 identical real-text IDs with GPU head/GDN, resident host weights and 1536 MiB expert cache. CPU HC 19.9789 s / 6.40676 t/s; CUDA HC 16.0848 s / 7.95783 t/s (+24.2%). HC attention 17.9249 -> 5.23614 ms/token; HC FFN 24.3267 -> 12.0998 ms/token. CUDA HC path QSA 27.9222 ms/token, MoE 50.4769 ms/token. Cache upload 90.2621 -> 89.7565 MiB/token. Against matched CPU-HC path top1 116/128, mean KL 0.0825717568; against llama CPU oracle top1 117/128, mean KL 0.0813405685. Numerical divergence remains unacceptable as a strict parity result; no quality certification. Despite only 345.156 MiB HC payload, reported free VRAM fell from 700 to 58 MiB after the 80 mixers (240 separate weight/gamma allocations plus workspace). Actual overhead must be measured, not inferred from payload.
+
+Next experiment: group HC matrices and gamma in one aligned CUDA arena, retaining identical kernels and original weights. Add an opt-in ten-layer CUDA short-dense QSA bank in a separate aligned arena: original Q/K/V/output weights (~177.7 MiB from audited IQ2_M tensor groups, plus alignment), 5 MiB F32 KV capacity (128 positions across ten layers), shared workspace. GPU RMS/RoPE, causal dot/softmax/value gather, sigmoid gate and output projection, with only mixed input and final output transferred in the untraced run. No indexer projection on this path because all 128 visible positions fit within the reference dense budget; this is not sparse QSA, quantized KV or production long context. Compare CPU QSA vs CUDA QSA with **both** using arena-backed HC, GPU GDN/head and same 1024 MiB expert cache. Fresh states, fixed sequence, reported memory and logits metrics; use 768 MiB if memory preflight rejects 1024. The arena layout is an optimization hypothesis, not a measured saving yet. Actual CUDA compiler and numerical/performance test pending on desktop; script syntax checked.
+
+```sh
+bash tools/qwen4_profile_cuda_qsa.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
@@ -457,3 +465,4 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
 - [ ] Release decision after reproducible quality and performance tests.
+
