@@ -204,6 +204,66 @@ static void state_probe(const GgufFile& g,const Trace& t) {
     }
     std::cout<<"STATE GRAPH REPLAY COMPLETE (diagnostic, no parity threshold)\n";
 }
+// Teacher-force the already-gated PLE activations to isolate just the
+// normalization, four dilated taps, rounding order and SiLU. No projections
+// or other model layers are evaluated and no full weight load is required.
+static void ple_conv_probe(const GgufFile& g,const Trace& t) {
+    using P=PleWeights;
+    using namespace hc_graph_detail;
+    constexpr size_t M=8;
+    const char* labels[M]={"f32 forward","f32 reverse","f32 pairwise","fma forward",
+                           "fma reverse","f64 products","f64 rounded products","ggml dot"};
+    auto gamma=small(g,"blk.1.ple_norm_conv.weight",{P::C});
+    auto weights=small(g,"blk.1.ple_conv1d.weight",{P::K,P::C});
+    float eps=opt(g,"qwen4exp.attention.layer_norm_rms_epsilon");
+    std::vector<Vec> normalized;
+    std::array<size_t,M> counts{};
+    for(uint32_t pos=0;pos<t.steps();++pos) {
+        const auto& gated=t.get(pos,"ple_gated_value-1",P::C);
+        const auto& ref=t.get(pos,"ple_conv_out-1",P::C);
+        Context c;
+        auto* n=ggml_mul(c,ggml_rms_norm(c,f32(c,gated,P::N,P::H),eps),
+                             f32(c,gamma,P::N,P::H));
+        compute(c,n);normalized.push_back(get(n));
+        std::array<Vec,M> raw;
+        for(auto& v:raw)v.resize(P::C);
+        Vec taps(P::K*P::C);
+        for(size_t j=0;j<P::C;++j) {
+            float x[P::K],w[P::K],p[P::K];
+            for(size_t k=0;k<P::K;++k) {
+                size_t d=(P::K-1-k)*P::DIL;
+                x[k]=pos>=d?normalized[pos-d][j]:0.f;
+                w[k]=weights[j*P::K+k];
+                volatile float rounded=x[k]*w[k];
+                p[k]=rounded;taps[j*P::K+k]=x[k];
+            }
+            volatile float a=0,b=0;
+            float fa=0,fb=0;double da=0,db=0;
+            for(size_t k=0;k<P::K;++k) {
+                size_t r=P::K-1-k;
+                a=a+p[k];b=b+p[r];
+                fa=std::fma(x[k],w[k],fa);fb=std::fma(x[r],w[r],fb);
+                da+=double(x[k])*double(w[k]);db+=double(p[k]);
+            }
+            volatile float l=p[0]+p[1],r=p[2]+p[3];
+            raw[0][j]=a;raw[1][j]=b;raw[2][j]=l+r;
+            raw[3][j]=fa;raw[4][j]=fb;raw[5][j]=float(da);raw[6][j]=float(db);
+        }
+        // Equivalent per-channel matrix shape to the current im2col path.
+        auto* dot=ggml_mul_mat(c,f32(c,weights,P::K,1,P::C),f32(c,taps,P::K,1,P::C));
+        compute(c,dot);raw[7]=get(dot);
+        std::cout<<"PLE CONV STEP "<<pos<<'\n';
+        for(size_t i=0;i<M;++i) {
+            auto* out=ggml_silu(c,f32(c,raw[i],P::N,P::H));
+            compute(c,out);auto values=get(out);
+            compare(labels[i],values,ref);
+            for(size_t j=0;j<P::C;++j)counts[i]+=values[j]==ref[j];
+        }
+    }
+    std::cout<<"===== PLE CONV ROUNDING SUMMARY =====\n";
+    for(size_t i=0;i<M;++i)std::cout<<labels[i]<<" exact="<<counts[i]<<"/"<<t.steps()*P::C<<'\n';
+    std::cout<<"PLE CONV REPLAY COMPLETE (diagnostic, no parity threshold)\n";
+}
 // Reference inputs at every token; no accumulated cross-layer residual error.
 static void moe_qsa_probe(const GgufFile& g,const Trace& t,bool qsa_only=false) {
     float scale=opt(g,"qwen4exp.expert_weights_scale"),eps=opt(g,"qwen4exp.expert_weights_norm_eps");
@@ -330,7 +390,7 @@ static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& nativ
 #endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa|--qsa-matrix]");
+        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa|--qsa-matrix|--ple-conv]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
@@ -345,6 +405,7 @@ int main(int argc,char** argv) {
 #ifdef STRATA_Q4_LLAMA_DOT
             if(std::string(argv[3])=="--hc-graph")hc_probe(g,t);
             else if(std::string(argv[3])=="--state-graph")state_probe(g,t);
+            else if(std::string(argv[3])=="--ple-conv")ple_conv_probe(g,t);
             else if(std::string(argv[3])=="--moe-qsa")moe_qsa_probe(g,t);
             else if(std::string(argv[3])=="--qsa-matrix")moe_qsa_probe(g,t,true);
             else boundary_probe(g,t,Trace(argv[3]));
