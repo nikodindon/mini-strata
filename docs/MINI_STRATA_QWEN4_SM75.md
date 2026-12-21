@@ -364,6 +364,17 @@ python3 tools/qwen4_expert_cache_sim.py --self-test
 python3 tools/qwen4_expert_cache_sim.py "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace | tee benchmarks/qwen4/expert-cache-sim.log
 ```
 
+Desktop expert-cache simulation: 5120/5120 route records, 40960 accesses, 10452 MiB trunk expert payload, 326.62 MiB/token selected. First 32 train/warm, last 96 eval (30720 accesses). Global LRU hit percentages 0 / 47.41 / 66.63 / 77.13 / 82.05 for 256 / 512 / 1024 / 1536 / 2048 MiB respectively. Corresponding miss payload MiB/token 326.62 / 173.03 / 110.18 / 75.47 / 59.29. At 1536 MiB layer LRU 75.10%, static trained 45.41%; global LRU is the candidate for first cache integration at 1536 MiB (1215 MiB nominal remaining after measured GDN allocation). Locality is fixture-specific, transfer volume hypothetical, no measured GPU cache or PCIe rate.
+
+Next native expert CUDA dot qualification: original IQ2_S, IQ3_S and IQ4_XS blocks, Q8_K activations, signed DP4A in groups of eight with shared subscale, copied format codebooks only. Sample layers 0/10/39, six real positions, highest and lowest ranked selected expert per position; all three matrices (108 tests). Gate/up inputs are reference FFN HC mixes; down receives CPU-derived SwiGLU (with model clamp) identically on both paths. Compare native GPU pack bytes with CPU Q8_K, then dots using reference packing with original GGML CPU vec_dot, report per type and matrix coverage and resident kernel timings; no full weight load, no concatenated CUDA expert chain or cache yet. Host arithmetic scale grouping tested across 3000 synthetic blocks; actual compilation and SM75 testing pending. No claim of bit-exact dot product or model quality.
+
+```sh
+LLAMA=/mnt/data/sda1/llama.cpp2
+LIBDIR=$(dirname "$(find "$LLAMA/build" -name libggml-base.so -print -quit)")
+nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude -I"$LLAMA/ggml/include" tools/qwen4_cuda_expert_probe.cu -L"$LIBDIR" -lggml-cpu -lggml-base -o /tmp/q4-cuda-expert
+LD_LIBRARY_PATH="$LIBDIR:${LD_LIBRARY_PATH:-}" /tmp/q4-cuda-expert "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace | tee benchmarks/qwen4/cuda-expert-parity.log
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
