@@ -53,37 +53,43 @@ std::vector<float> read(const float* p,size_t n){
 }
 }
 struct CudaGdnLayer::Impl {
-    Matrix qkvz,ba,out;
+    std::unique_ptr<Matrix> qkvz,ba,out;
     float eps;
     Device<float> dx,projected,packed,state,history,recurrent,dy,conv,dt,aa,norm;
     Device<uint8_t> scratch;
-    Impl(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o)
-        :qkvz(q,N,W::C+W::V),ba(b,N,2*W::HV),out(o,W::V,N),eps(w.eps),
+    Impl(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only)
+        :qkvz(state_only?nullptr:std::make_unique<Matrix>(q,N,W::C+W::V)),
+        ba(state_only?nullptr:std::make_unique<Matrix>(b,N,2*W::HV)),
+        out(state_only?nullptr:std::make_unique<Matrix>(o,W::V,N)),eps(w.eps),
         dx(N),projected(IN),packed(IN),state(S),history(H),recurrent(OUT),dy(N),
         conv(W::K*W::C),dt(W::HV),aa(W::HV),norm(W::D),
-        scratch(std::max({qkvz.pack_bytes,ba.pack_bytes,out.pack_bytes})){
+        scratch(state_only?1:std::max({qkvz->pack_bytes,ba->pack_bytes,out->pack_bytes})){
         w.validate();
         upload(conv,w.conv);upload(dt,w.dt);upload(aa,w.a);upload(norm,w.norm);
         check(cudaMemset(state.p,0,S*sizeof(float)));
         check(cudaMemset(history.p,0,H*sizeof(float)));
     }
+    void run_state(){
+        gdn_prepare_conv<<<(W::C+255)/256,256>>>(history.p,projected.p,conv.p,packed.p);
+        check(cudaGetLastError());
+        gdn_prepare_heads<<<2*W::HK,W::D>>>(packed.p,projected.p,dt.p,aa.p,eps);
+        check(cudaGetLastError());
+        gdn_step<<<W::HV,W::D>>>(state.p,packed.p,norm.p,eps,recurrent.p);
+        check(cudaGetLastError());
+    }
 };
-CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o)
-    :p(std::make_unique<Impl>(w,q,b,o)){}
+CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only)
+    :p(std::make_unique<Impl>(w,q,b,o,state_only)){}
 CudaGdnLayer::~CudaGdnLayer()=default;
 CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace){
     if(x.size()!=N)throw std::runtime_error("invalid GPU GDN input");
     auto& d=*p;
+    if(!d.qkvz||!d.ba||!d.out)throw std::runtime_error("full GPU GDN invoked in state-only mode");
     upload(d.dx,x);
-    d.qkvz.run(d.dx.p,d.scratch.p,d.projected.p);
-    d.ba.run(d.dx.p,d.scratch.p,d.projected.p+W::C+W::V);
-    gdn_prepare_conv<<<(W::C+255)/256,256>>>(d.history.p,d.projected.p,d.conv.p,d.packed.p);
-    check(cudaGetLastError());
-    gdn_prepare_heads<<<2*W::HK,W::D>>>(d.packed.p,d.projected.p,d.dt.p,d.aa.p,d.eps);
-    check(cudaGetLastError());
-    gdn_step<<<W::HV,W::D>>>(d.state.p,d.packed.p,d.norm.p,d.eps,d.recurrent.p);
-    check(cudaGetLastError());
-    d.out.run(d.recurrent.p+W::V,d.scratch.p,d.dy.p);
+    d.qkvz->run(d.dx.p,d.scratch.p,d.projected.p);
+    d.ba->run(d.dx.p,d.scratch.p,d.projected.p+W::C+W::V);
+    d.run_state();
+    d.out->run(d.recurrent.p+W::V,d.scratch.p,d.dy.p);
     CudaGdnResult r;
     r.output=read(d.dy.p,N);
     if(trace){
@@ -92,6 +98,16 @@ CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace){
         r.gated=read(d.recurrent.p+W::V,W::V);
     }
     return r;
+}
+std::vector<float> CudaGdnLayer::step_state(const std::vector<float>& q,const std::vector<float>& b){
+    if(q.size()!=W::C+W::V||b.size()!=2*W::HV)
+        throw std::runtime_error("invalid GPU GDN state-only input");
+    auto& d=*p;
+    if(d.qkvz||d.ba||d.out)throw std::runtime_error("state-only GDN invoked in full mode");
+    upload(d.projected,q);
+    check(cudaMemcpy(d.projected.p+W::C+W::V,b.data(),b.size()*sizeof(float),cudaMemcpyHostToDevice));
+    d.run_state();
+    return read(d.recurrent.p+W::V,W::V);
 }
 void cuda_gdn_report_memory(){
     size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
