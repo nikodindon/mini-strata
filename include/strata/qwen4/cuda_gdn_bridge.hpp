@@ -19,11 +19,13 @@ class CudaGdnLayer {
     std::unique_ptr<Impl> p;
 public:
     CudaGdnLayer(const GdnWeights&, CudaGdnMatrixView qkvz,
-                 CudaGdnMatrixView ba, CudaGdnMatrixView out);
+                 CudaGdnMatrixView ba, CudaGdnMatrixView out,bool state_only=false);
     ~CudaGdnLayer();
     CudaGdnLayer(const CudaGdnLayer&)=delete;
     CudaGdnLayer& operator=(const CudaGdnLayer&)=delete;
     CudaGdnResult step(const std::vector<float>& input, bool trace);
+    // CPU projections on both sides; only the convolution/recurrent state is CUDA.
+    std::vector<float> step_state(const std::vector<float>& qkvz,const std::vector<float>& beta_alpha);
 };
 void cuda_gdn_initialize();
 void cuda_gdn_report_memory();
