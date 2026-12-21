@@ -41,6 +41,10 @@
 #include <memory>
 #include <cstdlib>
 #include <future>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
 #include "qwen4_forward_trace.hpp"
 
 using namespace strata;
@@ -211,6 +215,80 @@ static Vec project_head(const DenseProjection& m,const Vec& x,size_t threads){
     if(result.size()!=m.out)throw std::runtime_error("parallel head output size");
     return result;
 }
+// A single caller dispatches independent row shards to parked workers.
+// The original projection and quantized dot path are retained. The graph
+// backend runs only after every worker has completed the current matrix.
+class TrunkProjectionPool {
+    using Job=std::packaged_task<Vec()>;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<Job> queue;
+    std::vector<std::thread> workers;
+    bool stopping=false;
+    void stop(){
+        {std::lock_guard<std::mutex> lock(mutex);stopping=true;}
+        cv.notify_all();
+        for(auto& t:workers)if(t.joinable())t.join();
+    }
+    void worker(){
+        for(;;){
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock,[&]{return stopping||!queue.empty();});
+                if(stopping&&queue.empty())return;
+                job=std::move(queue.front());queue.pop_front();
+            }
+            job();
+        }
+    }
+public:
+    uint64_t parallel_calls=0,parallel_bytes=0;
+    explicit TrunkProjectionPool(size_t threads){
+        if(!threads||threads>32)throw std::invalid_argument("invalid trunk thread count");
+        if(threads==1)return;
+        try{
+            workers.reserve(threads);
+            for(size_t t=0;t<threads;++t)workers.emplace_back([this]{worker();});
+        }catch(...){stop();throw;}
+    }
+    ~TrunkProjectionPool(){stop();}
+    TrunkProjectionPool(const TrunkProjectionPool&)=delete;
+    TrunkProjectionPool& operator=(const TrunkProjectionPool&)=delete;
+    Vec project(const DenseProjection& m,const Vec& x){
+        const size_t n=workers.size();
+        // Keep short beta/alpha and indexer projections serial.
+        if(!n||m.bytes<(1u<<20)||m.out<1024||m.out<n)return m.project(x,1);
+        const size_t stride=m.validate();
+        std::deque<Job> batch;
+        std::vector<std::future<Vec>> futures;
+        futures.reserve(n);
+        Vec result;result.reserve(m.out);
+        for(size_t i=0;i<n;++i){
+            const size_t first=m.out*i/n,last=m.out*(i+1)/n;
+            DenseProjection part{m.type,m.data+first*stride,(last-first)*stride,m.in,last-first};
+            batch.emplace_back([part,&x]{return part.project(x,1);});
+            futures.push_back(batch.back().get_future());
+        }
+        // Build every task before publishing. All futures are drained even
+        // on error, so the borrowed input cannot outlive this call.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(!queue.empty())throw std::logic_error("concurrent trunk dispatch");
+            queue.swap(batch);
+        }
+        cv.notify_all();
+        std::exception_ptr failure;
+        for(auto& future:futures){
+            try{auto v=future.get();result.insert(result.end(),v.begin(),v.end());}
+            catch(...){if(!failure)failure=std::current_exception();}
+        }
+        if(failure)std::rethrow_exception(failure);
+        if(result.size()!=m.out)throw std::runtime_error("parallel trunk output size");
+        ++parallel_calls;parallel_bytes+=m.bytes;
+        return result;
+    }
+};
 struct ForwardProfile {
     using Clock=std::chrono::steady_clock;
     enum Stage{EMBED,PLE,HC_ATTN,GDN,QSA,HC_FFN,MOE,RESIDUAL,HC_HEAD,LOGITS,COUNT};
@@ -243,10 +321,11 @@ struct Forward {
     size_t pos=0;
     ForwardProfile profile;
     size_t head_threads;
-    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1):w(weights),g(model),
+    TrunkProjectionPool trunk_pool;
+    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1):w(weights),g(model),
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
-        cfg(hash_config(g)),hash(cfg),head_threads(threads) {
+        cfg(hash_config(g)),hash(cfg),head_threads(threads),trunk_pool(trunk_threads) {
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         size_t limit=30, used=0;
         const std::string mode=std::getenv("STRATA_Q4_CUDA_GDN_MODE")?std::getenv("STRATA_Q4_CUDA_GDN_MODE"):"FULL";
@@ -302,7 +381,7 @@ struct Forward {
         profile.mark(ForwardProfile::EMBED);
         for(size_t i=0;i<L;++i) {
             std::string p="blk."+std::to_string(i)+".";
-            auto proj=[&](const char* name,size_t in,size_t out,const Vec& a){return w.mat(p+name,in,out).project(a,1);};
+            auto proj=[&](const char* name,size_t in,size_t out,const Vec& a){return trunk_pool.project(w.mat(p+name,in,out),a);};
             auto small=[&](const char* name,std::vector<uint64_t> shape){return w.small(p+name,shape);};
             if(i==1) {
                 using P=PleWeights;P a;a.eps=eps;
@@ -507,11 +586,23 @@ int main(int argc,char** argv) {
 #if !defined(STRATA_Q4_LLAMA_HC_GRAPH) || !defined(STRATA_Q4_LLAMA_MOE_GRAPH) || defined(STRATA_Q4_CUDA_GDN_CHAIN)
         if(copy||access!="COPY")throw std::runtime_error("borrow comparison requires CPU HC/MoE graph build");
 #endif
+        size_t trunk_threads=1;
+        if(const char* v=std::getenv("STRATA_Q4_TRUNK_THREADS")){
+            size_t end=0;trunk_threads=std::stoul(v,&end);
+            if(end!=std::strlen(v)||trunk_threads<1||trunk_threads>32)throw std::runtime_error("trunk threads must be 1..32");
+        }
+        const char* trunk_serial=std::getenv("STRATA_Q4_SERIAL_TRUNK_OUTPUT");
+        if(trunk_serial&&(!*trunk_serial||trunk_threads==1||serial||paired||copy||std::string(trunk_serial)==argv[2]||std::ifstream(trunk_serial,std::ios::binary).good()))
+            throw std::runtime_error("invalid or existing serial trunk output");
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+        if(trunk_serial||trunk_threads!=1)throw std::runtime_error("trunk pool comparison requires CPU-only build");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
+            std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
 #if defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_LLAMA_MOE_GRAPH)
             hc_graph_detail::weight_access={};
             hc_graph_detail::weight_access.borrow=borrow;
@@ -519,7 +610,7 @@ int main(int argc,char** argv) {
             (void)borrow;
 #endif
             std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
-            Q4Trace dump(path);Forward f(r,g,force_cpu,threads);
+            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
             for(size_t i=0;i<ids.size();++i) {
@@ -532,6 +623,7 @@ int main(int argc,char** argv) {
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
             }
             f.profile.report(ids.size());
+            std::cout<<"TRUNK_POOL_TOTAL parallel_calls="<<f.trunk_pool.parallel_calls<<" parallel_bytes="<<f.trunk_pool.parallel_bytes<<std::endl;
 #if defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_LLAMA_MOE_GRAPH)
             const auto& wa=hc_graph_detail::weight_access;
             std::cout<<"WEIGHT_ACCESS_TOTAL borrowed_tensors="<<wa.borrowed_tensors<<" borrowed_bytes="<<wa.borrowed_bytes
@@ -546,7 +638,8 @@ int main(int argc,char** argv) {
         if(paired)run(paired,true,head_threads);
         if(serial)run(serial,true,1);
         if(copy)run(copy,true,head_threads,false);
-        run(argv[2],false,head_threads,access=="BORROW");
+        if(trunk_serial)run(trunk_serial,true,head_threads,access=="BORROW",1);
+        run(argv[2],false,head_threads,access=="BORROW",trunk_threads);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
