@@ -383,6 +383,14 @@ Next opt-in GPU expert diagnostic: keep CPU graph router, shared expert and orde
 bash tools/qwen4_profile_experts.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1536
 ```
 
+Desktop expert/cache integration (user-supplied run `expert-profile.OGhcLe`, code cee49390): one 25,025,610,240-byte resident load, same 128 real-text positions. GTX 1650 SUPER SM75, 4 GiB nominal, Ryzen 1600 AF, 32 GiB host, 6 workers. GDN+CPU experts 24.6832 s / 5.18571 t/s; GDN+GPU staging 24.2179 s / 5.28536 t/s; GDN+GPU cache 1536 MiB 21.1414 s / 6.05447 t/s (+16.75% vs CPU experts; +14.55% vs staging). MoE 82.921 / 78.5734 / 53.3332 ms/token respectively. Cache 29746/40960 hits (72.62%), 11214 misses, 9819 evictions, peak 1609867264 bytes, 1216 MiB CUDA free after allocation. Upload 43838865408 -> 12114771968 bytes (326.625 -> 90.2621 MiB/token). All 31,784,960 staged and cached GPU logits bit-exact. Against llama CPU oracle: GDN top1 117/128, top10 1140/1280, mean KL 0.0466602221; stage/cache top1 117/128, top10 1119/1280, mean KL 0.0603926078, max KL 1.03876. Cache itself introduces no additional difference on this fixture, but GPU numerics not certified, and fixed-token throughput is not production decode throughput.
+
+Next: bounded free-running greedy text continuation (not chat). Same immutable resident weights and fresh sequence state for forced CPU, GPU staging and GPU cache. Native tokenizer round-trip for a raw text prompt, prompt+generation budget <=128, max 64 generated tokens, stop on declared EOS/EOT/EOM token IDs, no MTP/sampling beyond argmax. The first generated ID comes from the last prompt evaluation; subsequent forward steps feed previous generated IDs, with separate prefill and decode wall times. Save raw IDs, decoded text and evaluated logits; compare CPU/cache common generated prefix and require GPU staging/cache IDs and evaluated logits bit-exact. Synthetic extracted-loop test (fixed mode, one-token budget, stop token) and shell syntax passed; CUDA compilation and real model free generation pending. This does not qualify chat templates, tools, long context or OpenCode.
+
+```sh
+bash tools/qwen4_greedy_smoke.sh "$MODEL" /mnt/data/sda1/llama.cpp2 1536
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
@@ -416,7 +424,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Native CUDA GDN recurrent core on three sampled layers, 128 real trace positions, tolerance and reset/replay passed.
 - [x] Native CUDA GDN full state path (convolution and input preparation included), three sampled layers, 128 real trace positions.
 - [x] Native CUDA IQ2_S/IQ3_S/IQ4_XS isolated expert projection parity (108 matrices).
-- [ ] SM75 integrated expert/cache optimization.
+- [x] SM75 integrated expert/cache fixed-token diagnostic, staged/cache logits exact; further performance and quality qualification pending.
+- [ ] Short free-running greedy continuation CPU vs staged/cached GPU.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
 - [ ] Release decision after reproducible quality and performance tests.
