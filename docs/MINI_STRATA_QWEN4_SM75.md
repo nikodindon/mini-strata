@@ -391,6 +391,15 @@ Next: bounded free-running greedy text continuation (not chat). Same immutable r
 bash tools/qwen4_greedy_smoke.sh "$MODEL" /mnt/data/sda1/llama.cpp2 1536
 ```
 
+Desktop free-running generation milestone (user-supplied run `greedy.BD6XUy`, code d8eb368f): raw prompt "The capital of France is", 5 prompt IDs and 64 freely generated IDs per mode (budget stop; 63 decode steps). CPU prefill 1.70963 s, decode 20.1222 s / 3.13088 t/s; staged GPU 0.989222 s, 11.9158 s / 5.28711 t/s; cached GPU 0.910897 s, 9.51977 s / 6.61781 t/s (+25.17% vs staging, 2.11x CPU). All three continuations start correctly with Paris and continue with coherent lists of country capitals. Staging/cache generated IDs and all 16,885,760 evaluated logits bit-exact (68 x 248320). Cache hits 18904/21760 (86.875%), misses 2856, evictions 1429; transfer 326.625 -> 43.011 MiB per evaluated token. This repetitive prompt is not a representative coding workload. CPU/GPU share 5 generated IDs, first generated divergence at index 5 (context row 9, CPU ID 279, GPU ID 9564); even earlier prefill argmax differences at rows 0 and 1. Different continuation is not automatically a quality failure, nor proof that remaining numerical drift is harmless. No chat template, coding, tool calls or stop-token behavior qualified by this run.
+
+Offline alignment diagnostic: use existing prompt IDs, generated IDs and both full logits files, compare only rows with identical input histories through and including first differing prediction; check stored greedy argmax identities, report rank, candidate probability and top1 margin on divergent row, KL and cosine on all aligned rows. Never compare subsequent divergent histories. Synthetic tests for first divergence, identical and unequal lengths, immediate divergence and truncated logits passed. Real run pending; no model load needed.
+
+```sh
+python3 tools/qwen4_greedy_alignment.py --self-test
+python3 tools/qwen4_greedy_alignment.py benchmarks/qwen4/greedy.BD6XUy | tee benchmarks/qwen4/greedy.BD6XUy/alignment.log
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
@@ -425,7 +434,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Native CUDA GDN full state path (convolution and input preparation included), three sampled layers, 128 real trace positions.
 - [x] Native CUDA IQ2_S/IQ3_S/IQ4_XS isolated expert projection parity (108 matrices).
 - [x] SM75 integrated expert/cache fixed-token diagnostic, staged/cache logits exact; further performance and quality qualification pending.
-- [ ] Short free-running greedy continuation CPU vs staged/cached GPU.
+- [x] Short free-running greedy continuation CPU vs staged/cached GPU (64 IDs, exact staged/cache outputs, GPU quality still diagnostic).
+- [ ] Align first free-running CPU/GPU divergence and qualify chat templates / EOS.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
 - [ ] Release decision after reproducible quality and performance tests.
