@@ -190,6 +190,25 @@ The 128-token real-text prefix gate at `f2f6c28a` passed on the same GTX 1650 SU
 bash tools/qwen4_qualify_cpu.sh "$MODEL" /mnt/data/sda1/llama.cpp2 --text128
 ```
 
+### Native SM75 CUDA GDN recurrent core (2026-12-21)
+
+Reference desktop, GTX 1650 SUPER (SM75), IQ2_M model, 128 real-text trace positions, layers 0, 1 and 10; probe at commit `b568d802`. CPU prepares the projected inputs, GPU owns the recurrent matrix and gated output. Each row represents 524,288 values per comparison.
+
+| Layer | Mean recurrent kernel ms/token | Gated vs llama NRMSE | Final matrix vs scalar NRMSE |
+|---:|---:|---:|---:|
+| 0 | 0.108375 | 1.52175e-07 | 7.79932e-07 |
+| 1 | 0.102788 | 2.11013e-07 | 3.92069e-07 |
+| 10 | 0.102494 | 2.30683e-07 | 9.36004e-07 |
+
+All raw output, gated output (scalar and llama trace references), final matrix comparisons and GPU prefix reset/replay passed. Zero values outside tolerance; maximum gated-vs-llama absolute error 1.43051e-06. Mean kernel time across sampled layers is 0.104552 ms/token; this excludes host transfers, input preparation, projections and the rest of the model, and is not end-to-end throughput.
+
+The optional `--full` mode added at `7d42109e` moves the causal convolution, its history, SiLU, Q/K L2 normalization and beta/alpha preparation to CUDA as well. It compares prepared Q/K, V, beta/gate and bypass Z, final convolution history (bit-exact), recurrence and reset/replay. It still consumes recorded reference projections and is not a full native layer or engine. GPU validation of this new mode is pending.
+
+```sh
+nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude tools/qwen4_cuda_gdn_probe.cu -o /tmp/q4-cuda-gdn
+/tmp/q4-cuda-gdn "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace --full
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
@@ -222,6 +241,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Three-token CPU diagnostic: full logits bit-exact against llama.cpp, all 120 residual comparisons numerically exact.
 - [x] Strict 32-token CPU reference gate: bit-exact logits and 1,280/1,280 residual tensors after PLE rounding correction.
 - [x] 128-token real-text prefix CPU reference gate: 31,784,960 logits and 5,120/5,120 residual tensors bit-exact.
+- [x] Native CUDA GDN recurrent core on three sampled layers, 128 real trace positions, tolerance and reset/replay passed.
+- [ ] Native CUDA GDN full state path (convolution and input preparation included).
 - [ ] SM75 expert/cache optimization.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
