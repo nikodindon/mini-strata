@@ -117,6 +117,25 @@ struct Metric{
         return ok;
     }
 };
+// Make two counterfactual packed activations. Codes (and K block sums)
+// are copied together; scales are copied separately. All four combinations
+// use the identical native GPU dot. No counterfactual affects the real chain.
+static void counterfactual(uint32_t at,const std::vector<uint8_t>& actual,
+                           const std::vector<uint8_t>& ref,
+                           std::vector<uint8_t>& actual_codes,
+                           std::vector<uint8_t>& actual_scales,
+                           size_t& changed_codes,size_t& changed_scales){
+    const size_t n=at==8?32:256,head=at==8?2:4,stride=at==8?34:292;
+    if(actual.size()!=ref.size()||actual.size()%stride)throw std::runtime_error("counterfactual geometry");
+    actual_codes=actual;actual_scales=ref;
+    changed_codes=changed_scales=0;
+    for(size_t off=0;off<actual.size();off+=stride){
+        std::copy_n(ref.data()+off,head,actual_codes.data()+off);
+        std::copy_n(actual.data()+off,head,actual_scales.data()+off);
+        changed_scales+=std::memcmp(actual.data()+off,ref.data()+off,head)!=0;
+        for(size_t j=0;j<n;++j)changed_codes+=actual[off+head+j]!=ref[off+head+j];
+    }
+}
 struct PackDiff{
     size_t blocks=0,scales=0,codes=0,sums=0;int max_delta=0,first=-1;
     void add(uint32_t at,const std::vector<uint8_t>& a,const std::vector<uint8_t>& b,int pos){
@@ -152,7 +171,7 @@ static bool run_layer(const GgufFile& g,const Records& refs,unsigned l,float eps
     w.dt=weight(g,p+"ssm_dt.bias",{W::HV});w.a=weight(g,p+"ssm_a",{W::HV});
     w.norm=weight(g,p+"ssm_norm.weight",{W::D});w.validate();
     const size_t hsize=(W::K-1)*W::C;
-    Device<float> dx(N),projected(IN),packed(IN),state(S),history(hsize),recurrent(OUT),dy(N);
+    Device<float> dx(N),projected(IN),packed(IN),state(S),history(hsize),recurrent(OUT),dy(N),diag_y(N);
     Device<float> conv(w.conv.size()),dt(w.dt.size()),aa(w.a.size()),norm(w.norm.size()),ref_gated(W::V);
     Device<uint8_t> scratch(std::max({qkvz.pack_bytes,ba.pack_bytes,out.pack_bytes})),ref_pack(out.pack_bytes);
     upload(conv,w.conv);upload(dt,w.dt);upload(aa,w.a);upload(norm,w.norm);
@@ -166,9 +185,11 @@ static bool run_layer(const GgufFile& g,const Records& refs,unsigned l,float eps
         out.run(recurrent.p+W::V,scratch.p,dy.p);
     };
     reset();GdnState cpu;
-    Metric mq,mb,mg,my,ms,mh;PackDiff packdiff;
+    Metric mq,mb,mg,my,ms,mh,m_ref_dot,m_codes,m_scales,m_interaction;
+    PackDiff packdiff;size_t changed_pos=0,failed_pos=0,failed_same_pack=0;
     Vec actual_q(W::C+W::V),actual_b(2*W::HV),actual_g(W::V),actual_y(N),matrix(S),hist(hsize);
-    std::vector<uint8_t> a(out.pack_bytes),b(out.pack_bytes);
+    std::vector<uint8_t> a(out.pack_bytes),b(out.pack_bytes),codes_only,scales_only;
+    Vec ref_dot(N),code_dot(N),scale_dot(N);
     std::vector<Vec> outputs;
     cudaEvent_t begin{},end{};check(cudaEventCreate(&begin));check(cudaEventCreate(&end));double elapsed=0;
     for(unsigned pos=0;pos<STEPS;++pos){
@@ -180,11 +201,32 @@ static bool run_layer(const GgufFile& g,const Records& refs,unsigned l,float eps
         download(actual_q,projected.p);download(actual_b,projected.p+W::C+W::V);
         download(actual_g,recurrent.p+W::V);download(actual_y,dy.p);
         mq.add(actual_q,r.qkvz,pos);mb.add(actual_b,r.ba,pos);
-        mg.add(actual_g,r.gated,pos);my.add(actual_y,r.out,pos);
+        mg.add(actual_g,r.gated,pos);
+        const size_t before=my.outside;my.add(actual_y,r.out,pos);
+        const size_t failed=my.outside-before;failed_pos+=failed!=0;
         if(out.at){
             download(a,scratch.p);
             upload(ref_gated,r.gated);launch_pack(out.at,ref_gated.p,out.in,ref_pack.p);
             download(b,ref_pack.p);packdiff.add(out.at,a,b,pos);
+            size_t cc=0,sc=0;
+            counterfactual(out.at,a,b,codes_only,scales_only,cc,sc);
+            changed_pos+=(cc||sc);failed_same_pack+=failed&&a==b;
+            // Pure reference gated activation, packed by the native GPU path.
+            launch(out.type,out.data.p,ref_pack.p,out.in,out.out,out.stride,diag_y.p);
+            download(ref_dot,diag_y.p);m_ref_dot.add(ref_dot,r.out,pos);
+            // Actual codes + reference scales, then reference codes + actual scales.
+            upload(ref_pack,codes_only);
+            launch(out.type,out.data.p,ref_pack.p,out.in,out.out,out.stride,diag_y.p);
+            download(code_dot,diag_y.p);m_codes.add(code_dot,ref_dot,pos);
+            upload(ref_pack,scales_only);
+            launch(out.type,out.data.p,ref_pack.p,out.in,out.out,out.stride,diag_y.p);
+            download(scale_dot,diag_y.p);m_scales.add(scale_dot,ref_dot,pos);
+            for(size_t j=0;j<N;++j)
+                m_interaction.add(actual_y[j],float(double(code_dot[j])+scale_dot[j]-ref_dot[j]),pos);
+            if(failed||cc){
+                std::cout<<"  OUTPUT EVENT pos="<<pos<<" outside="<<failed
+                         <<" scale_blocks_changed="<<sc<<" codes_changed="<<cc<<'\n';
+            }
         }
         cpu.step(w,r.qkvz,r.ba);outputs.push_back(actual_y);
     }
@@ -200,7 +242,19 @@ static bool run_layer(const GgufFile& g,const Records& refs,unsigned l,float eps
     ok=my.report("projected output vs llama trace")&&ok;
     ok=ms.report("final matrix vs teacher-forced scalar",2e-4)&&ok;
     ok=mh.report("final history vs teacher-forced scalar",2e-4)&&ok;
-    if(out.at)packdiff.report();
+    if(out.at){
+        packdiff.report();
+        std::cout<<"  OUTPUT POSITIONS changed_pack="<<changed_pos<<" failed="<<failed_pos
+                 <<" failed_with_identical_pack="<<failed_same_pack<<'\n';
+        const bool ref_ok=m_ref_dot.report("reference gated -> native pack/dot vs llama trace");
+        ok=ref_ok&&ok;
+        // The following deliberately measure perturbations, not pass/fail gates.
+        m_codes.report("diagnostic actual codes only vs reference dot");
+        m_scales.report("diagnostic actual scales only vs reference dot");
+        m_interaction.report("diagnostic combined effect reconstruction");
+        std::cout<<"  REFERENCE ISOLATION "<<(ref_ok&&failed_same_pack==0?"PASS":"FAIL")
+                 <<" (does not override strict chain result)\n";
+    }
     reset();bool replay=true;
     for(unsigned pos=0;pos<STEPS;++pos){
         upload(dx,refs.at({pos,l}).hc);step();download(actual_y,dy.p);
