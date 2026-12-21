@@ -7,7 +7,7 @@ LLAMA=$(realpath "${2:?missing llama checkout}")
 REF=$(realpath "${3:?missing reference directory}")
 LAYERS=${4:-30}
 MODE=${STRATA_Q4_CUDA_GDN_MODE:-FULL}
-case "$MODE" in FULL|STATE_ONLY) ;; *) echo "invalid GPU GDN mode" >&2; exit 2;; esac
+case "$MODE" in FULL|STATE_ONLY|PROJECTIONS_ONLY) ;; *) echo "invalid GPU GDN mode" >&2; exit 2;; esac
 export STRATA_Q4_HC_PRECISION=Q8 STRATA_Q4_CUDA_GDN_MODE="$MODE"
 unset STRATA_Q4_PAIRED_CPU_OUTPUT
 [[ "$LAYERS" =~ ^([0-9]|[12][0-9]|30)$ ]] || { echo "GPU layer count must be 0..30" >&2; exit 2; }
@@ -22,6 +22,8 @@ LIBDIR=$(dirname "$LIB")
 mkdir -p benchmarks/qwen4
 if [[ "$MODE" == STATE_ONLY ]]; then
   RUN=$(mktemp -d benchmarks/qwen4/state-only-gdn.XXXXXX)
+elif [[ "$MODE" == PROJECTIONS_ONLY ]]; then
+  RUN=$(mktemp -d benchmarks/qwen4/projection-only-gdn.XXXXXX)
 else
   RUN=$(mktemp -d benchmarks/qwen4/hybrid-gdn.XXXXXX)
 fi
@@ -55,7 +57,7 @@ python3 tools/qwen4_compare_logits.py "$RUN/hybrid.f32" "$REF/llama.f32" \
   --tokens 128 | tee "$RUN/parity.log"
 
 python3 tools/qwen4_summarize_hybrid_gdn.py "$RUN" "$REF" | tee "$RUN/summary.log"
-if [[ "$MODE" == STATE_ONLY ]]; then
+if [[ "$MODE" != FULL ]]; then
   python3 tools/qwen4_locate_hybrid_drift.py "$RUN" "$REF" | tee "$RUN/early-drift.log"
 fi
 echo "RESULT_DIR=$RUN"
