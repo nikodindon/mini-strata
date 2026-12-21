@@ -205,9 +205,9 @@ static void state_probe(const GgufFile& g,const Trace& t) {
     std::cout<<"STATE GRAPH REPLAY COMPLETE (diagnostic, no parity threshold)\n";
 }
 // Reference inputs at every token; no accumulated cross-layer residual error.
-static void moe_qsa_probe(const GgufFile& g,const Trace& t) {
+static void moe_qsa_probe(const GgufFile& g,const Trace& t,bool qsa_only=false) {
     float scale=opt(g,"qwen4exp.expert_weights_scale"),eps=opt(g,"qwen4exp.expert_weights_norm_eps");
-    for(size_t layer:{0u,1u,2u,3u,4u,6u}) {
+    if(!qsa_only) for(size_t layer:{0u,1u,2u,3u,4u,6u}) {
         const std::string p="blk."+std::to_string(layer)+".",suffix="-"+std::to_string(layer);
         auto router=matrix(g,p+"ffn_gate_inp.weight",N,E),sg=matrix(g,p+"ffn_gate_inp_shexp.weight",N,1);
         MoeExpert shared{matrix(g,p+"ffn_gate_shexp.weight",N,F),matrix(g,p+"ffn_up_shexp.weight",N,F),matrix(g,p+"ffn_down_shexp.weight",F,N)};
@@ -256,6 +256,15 @@ static void moe_qsa_probe(const GgufFile& g,const Trace& t) {
             compare("graph pre",gr.pregate,rp);
             compare("graph gated",gr.gated,rg);
             compare("graph projected",out.project(gr.gated,1),ro);
+            if(qsa_only) {
+                for(size_t alignment:{0u,16u,32u,64u,128u,256u})for(bool fused:{false,true}){
+                    auto variant=graph.query_batched(w,q,iq,alignment,fused);
+                    std::cout<<"  MATRIX alignment="<<alignment<<" fused="<<fused<<'\n';
+                    compare("matrix pre",variant.pregate,rp);
+                    compare("matrix gated",variant.gated,rg);
+                    compare("matrix projected",out.project(variant.gated,1),ro);
+                }
+            }
             compare("F32 V pre",a.pregate,rp);compare("FP16-rounded V pre",b.pregate,rp);
             compare("F32 V gated",a.gated,rg);compare("FP16-rounded V gated",b.gated,rg);
             compare("F32 V projected",out.project(a.gated,1),ro);
@@ -321,7 +330,7 @@ static void boundary_probe(const GgufFile& g,const Trace& ref,const Trace& nativ
 #endif
 int main(int argc,char** argv) {
     try {
-        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa]");
+        if(argc!=3&&argc!=4)throw std::runtime_error("usage: q4-replay MODEL reference.f32.trace [native.f32.trace|--hc-graph|--state-graph|--moe-qsa|--qsa-matrix]");
 #ifdef STRATA_Q4_LLAMA_DOT
         ggml_cpu_init();std::cout<<"MODE GGML_CPU_DOT\n";
 #else
@@ -337,6 +346,7 @@ int main(int argc,char** argv) {
             if(std::string(argv[3])=="--hc-graph")hc_probe(g,t);
             else if(std::string(argv[3])=="--state-graph")state_probe(g,t);
             else if(std::string(argv[3])=="--moe-qsa")moe_qsa_probe(g,t);
+            else if(std::string(argv[3])=="--qsa-matrix")moe_qsa_probe(g,t,true);
             else boundary_probe(g,t,Trace(argv[3]));
             return 0;
 #else
