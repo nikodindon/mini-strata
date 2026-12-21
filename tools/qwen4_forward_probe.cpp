@@ -554,6 +554,22 @@ int main(int argc,char** argv) {
            meta(g,"qwen4exp.ple.ngram_size").u!=3||meta(g,"qwen4exp.ple.heads_per_ngram").u!=8||
            meta(g,"qwen4exp.ple.conv_kernel").u!=4||g.find("per_layer_token_embd.scale"))
             throw std::runtime_error("unsupported model contract");
+        // Opt-in free-running continuation. Keep the existing fixed-token
+        // path unchanged and never bypass the short-context diagnostic limit.
+        size_t greedy_tokens=0;
+        std::vector<int32_t> stop_ids;
+        if(const char* v=std::getenv("STRATA_Q4_GREEDY_TOKENS")){
+            size_t end=0;greedy_tokens=std::stoul(v,&end);
+            if(end!=std::strlen(v)||greedy_tokens<1||greedy_tokens>128-ids.size())
+                throw std::runtime_error("greedy budget must be positive and prompt+budget <= 128");
+            for(const char* k:{"tokenizer.ggml.eos_token_id","tokenizer.ggml.eot_token_id","tokenizer.ggml.eom_token_id"}){
+                if(auto* m=g.get(k);m&&(m->type==MetaType::U32||m->type==MetaType::I32)&&m->u<V)stop_ids.push_back(int32_t(m->u));
+            }
+            if(stop_ids.empty())throw std::runtime_error("missing generation stop metadata");
+            std::cout<<"GREEDY_BUDGET="<<greedy_tokens<<" prompt_tokens="<<ids.size()<<" stop_ids=";
+            for(auto id:stop_ids)std::cout<<id<<",";
+            std::cout<<std::endl;
+        }
         std::array<uint32_t,4> sections{};arr(g,"qwen4exp.rope.dimension_sections",sections);
         if(sections!=std::array<uint32_t,4>{11,11,10,0})throw std::runtime_error("unexpected rotary sections");
         const auto& recurrent=meta(g,"qwen4exp.attention.recurrent_layers");
@@ -655,8 +671,8 @@ int main(int argc,char** argv) {
         }
         gdn_control=std::getenv("STRATA_Q4_PAIRED_GDN_OUTPUT");
         staging_control=std::getenv("STRATA_Q4_PAIRED_STAGING_OUTPUT");
-        for(auto path:{gdn_control,staging_control})if(path&&(!*path||expert_mib<=0||paired||serial||copy||trunk_serial||ephemeral||
-                 std::string(path)==argv[2]||std::ifstream(path,std::ios::binary).good()))throw std::runtime_error("invalid expert control output");
+        for(auto path:{gdn_control,staging_control})if(path&&(!*path||expert_mib<=0||serial||copy||trunk_serial||ephemeral||
+                 (paired&&std::string(path)==paired)||std::string(path)==argv[2]||std::ifstream(path,std::ios::binary).good()))throw std::runtime_error("invalid expert control output");
         if(gdn_control&&staging_control&&std::string(gdn_control)==staging_control)throw std::runtime_error("duplicate control output");
 #endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
@@ -679,18 +695,52 @@ int main(int argc,char** argv) {
             Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
-            for(size_t i=0;i<ids.size();++i) {
+            size_t evaluated=0;
+            auto evaluate=[&](int32_t id){
+                const size_t i=evaluated++;
                 auto start=std::chrono::steady_clock::now();
-                auto logits=f.step(ids[i],i==0,dump);
+                auto logits=f.step(id,i==0,dump);
+                if(greedy_tokens)for(float v:logits)if(!std::isfinite(v))throw std::runtime_error("nonfinite greedy logit");
                 out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
                 if(!out)throw std::runtime_error("cannot write logits");
                 size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
-                std::cout<<"TOKEN pos="<<i<<" id="<<ids[i]<<" argmax="<<best<<" logit="<<logits[best]
+                std::cout<<"TOKEN pos="<<i<<" id="<<id<<" argmax="<<best<<" logit="<<logits[best]
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
+                return int32_t(best);
+            };
+            using Clock=std::chrono::steady_clock;
+            const auto prefill_start=Clock::now();
+            int32_t best=-1;
+            for(auto id:ids)best=evaluate(id);
+            const auto prefill_end=Clock::now();
+            if(greedy_tokens){
+                std::string generated_path=std::string(path)+".generated.ids";
+                if(std::ifstream(generated_path).good())throw std::runtime_error("generated IDs already exist");
+                std::ofstream generated(generated_path);
+                if(!generated)throw std::runtime_error("cannot open generated IDs");
+                size_t emitted=0;
+                bool stopped=false;
+                const auto decode_start=Clock::now();
+                while(emitted<greedy_tokens){
+                    generated<<best<<'\n';
+                    if(!generated)throw std::runtime_error("cannot write generated IDs");
+                    std::cout<<"GREEDY_TOKEN index="<<emitted<<" id="<<best<<std::endl;
+                    ++emitted;
+                    stopped=std::find(stop_ids.begin(),stop_ids.end(),best)!=stop_ids.end();
+                    if(stopped||emitted==greedy_tokens)break;
+                    best=evaluate(best);
+                }
+                const double decode_s=std::chrono::duration<double>(Clock::now()-decode_start).count();
+                const size_t decode_steps=evaluated-ids.size();
+                generated.close();if(!generated)throw std::runtime_error("generated IDs close failed");
+                std::cout<<"GREEDY_TOTAL prompt_tokens="<<ids.size()<<" generated="<<emitted
+                         <<" decode_steps="<<decode_steps<<" prefill_seconds="<<std::chrono::duration<double>(prefill_end-prefill_start).count()
+                         <<" decode_seconds="<<decode_s<<" decode_tok_s="<<(decode_steps&&decode_s>0?decode_steps/decode_s:0)
+                         <<" finish="<<(stopped?"eos":"budget")<<std::endl;
             }
-            f.profile.report(ids.size());
+            f.profile.report(evaluated);
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
-            if(f.gpu_experts)f.gpu_experts->report(ids.size());
+            if(f.gpu_experts)f.gpu_experts->report(evaluated);
 #endif
 #ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
             std::cout<<"GRAPH_POOL_TOTAL calls="<<graph_executor.calls<<" workspace_grows="<<graph_executor.grows
