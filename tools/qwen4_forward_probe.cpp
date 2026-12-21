@@ -583,8 +583,11 @@ int main(int argc,char** argv) {
         const char* copy=std::getenv("STRATA_Q4_COPY_WEIGHTS_OUTPUT");
         if(copy&&(!*copy||access!="BORROW"||serial||paired||std::string(copy)==argv[2]||std::ifstream(copy,std::ios::binary).good()))
             throw std::runtime_error("invalid or existing copy weights output");
-#if !defined(STRATA_Q4_LLAMA_HC_GRAPH) || !defined(STRATA_Q4_LLAMA_MOE_GRAPH) || defined(STRATA_Q4_CUDA_GDN_CHAIN)
-        if(copy||access!="COPY")throw std::runtime_error("borrow comparison requires CPU HC/MoE graph build");
+#if !defined(STRATA_Q4_LLAMA_HC_GRAPH) || !defined(STRATA_Q4_LLAMA_MOE_GRAPH)
+        if(copy||access!="COPY")throw std::runtime_error("borrow weights require HC/MoE CPU graph build");
+#endif
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+        if(copy)throw std::runtime_error("copy/borrow comparison requires CPU-only build");
 #endif
         size_t trunk_threads=1;
         if(const char* v=std::getenv("STRATA_Q4_TRUNK_THREADS")){
@@ -595,7 +598,7 @@ int main(int argc,char** argv) {
         if(trunk_serial&&(!*trunk_serial||trunk_threads==1||serial||paired||copy||std::string(trunk_serial)==argv[2]||std::ifstream(trunk_serial,std::ios::binary).good()))
             throw std::runtime_error("invalid or existing serial trunk output");
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
-        if(trunk_serial||trunk_threads!=1)throw std::runtime_error("trunk pool comparison requires CPU-only build");
+        if(trunk_serial)throw std::runtime_error("serial/parallel trunk comparison requires CPU-only build");
 #endif
         const std::string graph_mode=std::getenv("STRATA_Q4_GRAPH_POOL")?std::getenv("STRATA_Q4_GRAPH_POOL"):"0";
         if(graph_mode!="0"&&graph_mode!="1")throw std::runtime_error("graph pool must be 0 or 1");
@@ -651,7 +654,7 @@ int main(int argc,char** argv) {
         };
         // Recreate every recurrent, PLE and QSA state for each run. Shared
         // host weights are immutable; the CPU run creates no GPU GDN state.
-        if(paired)run(paired,true,head_threads);
+        if(paired)run(paired,true,head_threads,access=="BORROW",trunk_threads,graph_mode=="1");
         if(serial)run(serial,true,1);
         if(copy)run(copy,true,head_threads,false);
         if(trunk_serial)run(trunk_serial,true,head_threads,access=="BORROW",1);
