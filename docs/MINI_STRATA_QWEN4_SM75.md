@@ -217,6 +217,20 @@ nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude tools/qwen4_cuda_gdn_probe.cu -o /tmp/
 /tmp/q4-cuda-gdn "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace --full
 ```
 
+### Native SM75 dense DP4A projections (2026-12-21)
+
+Reference GTX 1650 SUPER, IQ2_M model, 16 selected positions from the 128-token real-text trace; nine GDN matrices across layers 0, 1, 10. Probe commit `7b674405`. Native GPU dots operate on original quantized GGUF rows, with GGML CPU Q8 activation packing. All 27 comparisons passed (2,073,600 scalar comparisons); CPU dot vs llama trace bit-exact for all 691,200 projection outputs. GPU vs reference maximum absolute error 3.8147e-06, largest NRMSE 1.07075e-06, zero outside tolerance.
+
+| Layer | QKVZ type | QKVZ ms | Beta/alpha F32 ms | Output type | Output ms |
+|---:|---|---:|---:|---|---:|
+| 0 | Q6_K | 0.293128 | 0.0076728 | Q8_0 | 0.145635 |
+| 1 | Q5_K | 0.313428 | 0.0076592 | Q5_K | 0.108615 |
+| 10 | Q4_K | 0.251168 | 0.0076634 | Q5_K | 0.108586 |
+
+These are repeated resident-matrix kernel timings, not end-to-end inference measurements. The arithmetic sum of mean projection and full-state kernel times is about 0.531 ms per sampled layer/token; excludes transfers, activation packing, HC, MoE and QSA.
+
+The optional `--gpu-pack` mode at `a64227f` adds native Q8_0 and Q8_K activation packing. It requires exact scale bytes, integer codes and (Q8_K) sixteen block sums against the actual reference CPU packer, with separate diagnostics on mismatches and separate GPU kernel timings. The same projection and trace comparisons remain mandatory. F32 input bypasses packing. GGML is still linked as the oracle, not as the GPU compute path. This mode is pending desktop qualification; no assumption of byte equality across CPU SIMD rounding implementations is made.
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
@@ -244,7 +258,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Real HC F32 graph parity on sampled trunk and head weights.
 - [x] Native CPU GDN recurrent core and synthetic tests.
 - [ ] Real GDN recurrent-core parity across chunk boundaries.
-- [ ] Native GDN input/output projections (Q4_K, Q5_K, Q6_K, Q8_0 and F32).
+- [x] Native CUDA GDN input/output projection dots (Q4_K, Q5_K, Q6_K, Q8_0 and F32), nine sampled matrices with CPU activation packing.
+- [ ] Native CUDA Q8 activation packing, exact encoded blocks and projection parity.
 - [ ] Integrate resident weight ownership with forward engine.
 - [x] Three-token CPU diagnostic: full logits bit-exact against llama.cpp, all 120 residual comparisons numerically exact.
 - [x] Strict 32-token CPU reference gate: bit-exact logits and 1,280/1,280 residual tensors after PLE rounding correction.
