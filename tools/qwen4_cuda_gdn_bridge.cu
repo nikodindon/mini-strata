@@ -22,24 +22,27 @@ size_t row_bytes(uint32_t type,size_t in){
 }
 struct Matrix {
     int in,out; uint32_t type,at; size_t stride,pack_bytes;
-    Device<uint8_t> data;
+    std::unique_ptr<Device<uint8_t>> owned;
+    uint8_t* data;
     static size_t checked_bytes(CudaGdnMatrixView m,int i,int o){
         if(m.in!=size_t(i)||m.out!=size_t(o)||!m.data||
            m.bytes!=row_bytes(m.type,m.in)*m.out)
             throw std::runtime_error("invalid GPU GDN matrix");
         return m.bytes;
     }
-    Matrix(CudaGdnMatrixView m,int i,int o)
+    Matrix(CudaGdnMatrixView m,int i,int o,uint8_t* arena=nullptr)
         :in(i),out(o),type(m.type),at(type==0?0:type==8?8:15),
         stride(row_bytes(type,i)),
         pack_bytes(at==0?size_t(i)*4:at==8?size_t(i/32)*34:size_t(i/256)*292),
-        data(checked_bytes(m,i,o)){
-        check(cudaMemcpy(data.p,m.data,m.bytes,cudaMemcpyHostToDevice));
+        owned(arena?nullptr:std::make_unique<Device<uint8_t>>(checked_bytes(m,i,o))),
+        data(arena?arena:owned->p){
+        checked_bytes(m,i,o);
+        check(cudaMemcpy(data,m.data,m.bytes,cudaMemcpyHostToDevice));
     }
     void run(const float* x,uint8_t* scratch,float* y)const{
         const uint8_t* a=reinterpret_cast<const uint8_t*>(x);
         if(at){launch_pack(at,x,in,scratch);a=scratch;}
-        launch(type,data.p,a,in,out,stride,y);
+        launch(type,data,a,in,out,stride,y);
     }
 };
 void upload(Device<float>& d,const std::vector<float>& v){
@@ -166,6 +169,16 @@ std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
     p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
     return read(p->dy.p,Impl::V);
 }
+namespace {
+size_t aligned(size_t n){return (n+255)&~size_t(255);}
+struct ArenaCursor {
+    uint8_t* base;size_t cap,used=0;
+    uint8_t* take(size_t n){
+        if(aligned(n)>cap-used)throw std::runtime_error("CUDA arena overflow");
+        auto* p=base+used;used+=aligned(n);return p;
+    }
+};
+}
 namespace hc_cuda_detail {
 constexpr int HC_N=2048,HC_C=8192,HC_R=256,HC_D=260,HC_COUNT=80;
 __global__ void norm(const float* x,const float* gamma,float eps,float* y){
@@ -196,14 +209,17 @@ __global__ void reduce(const float* normed,const float* gate,float* result){
 }
 struct Mixer {
     Matrix down,up;
-    Device<float> gamma{HC_C};
-    explicit Mixer(const CudaHcWeights& w):down(w.down,HC_C,HC_D),up(w.up,HC_R,HC_C){
-        upload(gamma,w.gamma);
+    float* gamma;
+    explicit Mixer(const CudaHcWeights& w,ArenaCursor& a)
+        :down(w.down,HC_C,HC_D,a.take(w.down.bytes)),up(w.up,HC_R,HC_C,a.take(w.up.bytes)),
+        gamma(reinterpret_cast<float*>(a.take(HC_C*sizeof(float)))){
+        check(cudaMemcpy(gamma,w.gamma.data(),HC_C*sizeof(float),cudaMemcpyHostToDevice));
     }
 };
 }
 struct CudaHcBank::Impl {
     using M=hc_cuda_detail::Mixer;
+    Device<uint8_t> arena;
     std::vector<std::unique_ptr<M>> mixers;
     float eps;
     Device<float> dx,normed,projected,low,gate,result;
@@ -218,7 +234,7 @@ struct CudaHcBank::Impl {
                w.up.type!=8||w.up.in!=HC_R||w.up.out!=HC_C||w.up.bytes!=size_t(HC_R/32)*34*HC_C||
                !w.down.data||!w.up.data||w.gamma.size()!=HC_C)
                 throw std::runtime_error("invalid GPU HC matrix geometry");
-            bytes+=w.down.bytes+w.up.bytes+HC_C*sizeof(float);
+            bytes+=aligned(w.down.bytes)+aligned(w.up.bytes)+aligned(HC_C*sizeof(float));
         }
         size_t free=0,total=0;
         check(cudaMemGetInfo(&free,&total));
@@ -226,13 +242,17 @@ struct CudaHcBank::Impl {
         if(free<bytes+workspace+(size_t(256)<<20))
             throw std::runtime_error("GPU HC bank leaves less than 256 MiB CUDA reserve");
         std::cout<<"CUDA_HC_RESIDENT mixers="<<weights.size()<<" bytes="<<bytes<<" scratch_bytes="<<workspace<<std::endl;
-        return HC_C;
+        return bytes;
     }
     explicit Impl(const std::vector<CudaHcWeights>& w,float e)
-        :eps(e),dx(checked(w,e)),normed(hc_cuda_detail::HC_C),projected(hc_cuda_detail::HC_D),
+        :arena(checked(w,e)),eps(e),dx(hc_cuda_detail::HC_C),normed(hc_cuda_detail::HC_C),projected(hc_cuda_detail::HC_D),
         low(hc_cuda_detail::HC_R),gate(hc_cuda_detail::HC_C),result(hc_cuda_detail::HC_N+4),
         scratch(hc_cuda_detail::HC_C/32*34){
-        for(const auto& m:w)mixers.push_back(std::make_unique<M>(m));
+        size_t bytes=0;
+        for(const auto& m:w)bytes+=aligned(m.down.bytes)+aligned(m.up.bytes)+aligned(hc_cuda_detail::HC_C*sizeof(float));
+        ArenaCursor cursor{arena.p,bytes};
+        for(const auto& m:w)mixers.push_back(std::make_unique<M>(m,cursor));
+        std::cout<<"CUDA_HC_ARENA bytes="<<cursor.used<<std::endl;
         cuda_gdn_report_memory();
     }
 };
@@ -243,7 +263,7 @@ std::vector<float> CudaHcBank::step(size_t mixer,const std::vector<float>& resid
     if(mixer>=p->mixers.size()||residual.size()!=HC_C)throw std::runtime_error("invalid GPU HC input");
     auto& d=*p;const auto& m=*d.mixers[mixer];
     upload(d.dx,residual);
-    norm<<<4,256>>>(d.dx.p,m.gamma.p,d.eps,d.normed.p);
+    norm<<<4,256>>>(d.dx.p,m.gamma,d.eps,d.normed.p);
     check(cudaGetLastError());
     m.down.run(d.normed.p,d.scratch.p,d.projected.p);
     prepare<<<1,HC_R>>>(d.projected.p,d.low.p,d.result.p);
@@ -252,6 +272,130 @@ std::vector<float> CudaHcBank::step(size_t mixer,const std::vector<float>& resid
     reduce<<<HC_N/256,256>>>(d.normed.p,d.gate.p,d.result.p);
     check(cudaGetLastError());
     return read(d.result.p,HC_N+4);
+}
+namespace qsa_cuda_detail {
+constexpr int NQ=2048,D=256,HQ=16,HK=2,CAP=128,LAYERS=10;
+constexpr int Q=HQ*D,KV=HK*D;
+// A single block per head. The four-stream text positions coincide in IMRoPE.
+__global__ void norm_rope(const float* raw,const float* gamma,float* dst,
+                          int stride,int pos,float eps,float base){
+    int h=blockIdx.x,j=threadIdx.x;
+    __shared__ double sums[D];
+    __shared__ float normalized[D];
+    float x=raw[h*stride+j];
+    sums[j]=double(x)*x;__syncthreads();
+    for(int n=D/2;n;n>>=1){if(j<n)sums[j]+=sums[j+n];__syncthreads();}
+    normalized[j]=(x*(1.f/sqrtf(float(sums[0]/D)+eps)))*gamma[j];
+    __syncthreads();
+    float y=normalized[j];
+    if(j<64){
+        float theta=float(pos)*powf(base,-float(j%32)/32.f);
+        float c=cosf(theta),s=sinf(theta);
+        y=j<32?y*c-normalized[j+32]*s:normalized[j-32]*s+y*c;
+    }
+    dst[h*D+j]=y;
+}
+// All visible cells fit in the index budget, no sparse selection yet.
+// One block per query head; compute each score with warp-cooperative dot,
+// then softmax in a fixed order and gather over token-major F32 values.
+__global__ void attention(const float* q,const float* qgate,const float* keys,
+                          const float* values,int used,float scale,float* pre,float* gated){
+    int h=blockIdx.x,j=threadIdx.x,lane=j%32,warp=j/32,kh=h/(HQ/HK);
+    __shared__ float scores[CAP];
+    for(int t=warp;t<used;t+=8){
+        float d=0;
+        for(int k=lane;k<D;k+=32)d+=q[h*D+k]*keys[t*KV+kh*D+k];
+        for(int n=16;n;n>>=1)d+=__shfl_down_sync(0xffffffffu,d,n);
+        if(lane==0)scores[t]=d*scale;
+    }
+    __syncthreads();
+    if(j==0){
+        float m=scores[0];for(int t=1;t<used;++t)m=fmaxf(m,scores[t]);
+        double sum=0;for(int t=0;t<used;++t){scores[t]=expf(scores[t]-m);sum+=scores[t];}
+        for(int t=0;t<used;++t)scores[t]/=float(sum);
+    }
+    __syncthreads();
+    float y=0;for(int t=0;t<used;++t)y+=scores[t]*values[t*KV+kh*D+j];
+    pre[h*D+j]=y;gated[h*D+j]=y*sigmoid_device(qgate[(2*h+1)*D+j]);
+}
+struct Layer {
+    Matrix q,k,v,out;
+    float *qn,*kn;
+    size_t used=0;
+    Layer(const CudaQsaWeights& w,ArenaCursor& a)
+        :q(w.q,NQ,2*Q,a.take(w.q.bytes)),k(w.k,NQ,KV,a.take(w.k.bytes)),
+         v(w.v,NQ,KV,a.take(w.v.bytes)),out(w.out,Q,NQ,a.take(w.out.bytes)),
+         qn(reinterpret_cast<float*>(a.take(D*sizeof(float)))),
+         kn(reinterpret_cast<float*>(a.take(D*sizeof(float)))){
+        check(cudaMemcpy(qn,w.q_norm.data(),D*sizeof(float),cudaMemcpyHostToDevice));
+        check(cudaMemcpy(kn,w.k_norm.data(),D*sizeof(float),cudaMemcpyHostToDevice));
+    }
+};
+}
+struct CudaQsaBank::Impl {
+    using Layer=qsa_cuda_detail::Layer;
+    Device<uint8_t> arena;
+    std::vector<std::unique_ptr<Layer>> layers;
+    float eps,base,scale;
+    Device<float> keys,values,dx,qgate,rawk,q,pre,gated,dy;
+    Device<uint8_t> scratch;
+    static size_t bytes(const std::vector<CudaQsaWeights>& ws){
+        using namespace qsa_cuda_detail;
+        if(ws.size()!=LAYERS)throw std::runtime_error("QSA requires 10 layers");
+        size_t n=0;
+        for(const auto& w:ws){
+            Matrix::checked_bytes(w.q,NQ,2*Q);Matrix::checked_bytes(w.k,NQ,KV);
+            Matrix::checked_bytes(w.v,NQ,KV);Matrix::checked_bytes(w.out,Q,NQ);
+            if(w.q_norm.size()!=D||w.k_norm.size()!=D)throw std::runtime_error("invalid QSA norm");
+            n+=aligned(w.q.bytes)+aligned(w.k.bytes)+aligned(w.v.bytes)+aligned(w.out.bytes)+2*aligned(D*sizeof(float));
+        }
+        return n;
+    }
+    static size_t checked(const std::vector<CudaQsaWeights>& w,float e,float b,float s){
+        using namespace qsa_cuda_detail;
+        if(!std::isfinite(e)||e<=0||!std::isfinite(b)||b<=0||!std::isfinite(s)||s<=0)
+            throw std::runtime_error("invalid QSA parameters");
+        size_t n=bytes(w),free=0,total=0;check(cudaMemGetInfo(&free,&total));
+        constexpr size_t workspace=(2*LAYERS*CAP*KV+2*NQ+5*Q+KV)*sizeof(float)+Q/256*292;
+        if(free<n+workspace+(size_t(256)<<20))throw std::runtime_error("QSA bank leaves less than 256 MiB CUDA reserve; lower expert cache");
+        return n;
+    }
+    Impl(const std::vector<CudaQsaWeights>& w,float e,float b,float s)
+        :arena(checked(w,e,b,s)),eps(e),base(b),scale(s),
+         keys(qsa_cuda_detail::LAYERS*qsa_cuda_detail::CAP*qsa_cuda_detail::KV),
+         values(qsa_cuda_detail::LAYERS*qsa_cuda_detail::CAP*qsa_cuda_detail::KV),
+         dx(qsa_cuda_detail::NQ),qgate(2*qsa_cuda_detail::Q),rawk(qsa_cuda_detail::KV),
+         q(qsa_cuda_detail::Q),pre(qsa_cuda_detail::Q),gated(qsa_cuda_detail::Q),
+         dy(qsa_cuda_detail::NQ),scratch(qsa_cuda_detail::Q/256*292){
+        ArenaCursor a{arena.p,bytes(w)};
+        for(const auto& layer:w)layers.push_back(std::make_unique<Layer>(layer,a));
+        std::cout<<"CUDA_QSA_RESIDENT layers="<<layers.size()<<" matrix_bytes="<<a.used
+                 <<" kv_bytes="<<2*qsa_cuda_detail::LAYERS*qsa_cuda_detail::CAP*qsa_cuda_detail::KV*sizeof(float)<<std::endl;
+        size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
+        if(free<(size_t(128)<<20))throw std::runtime_error("QSA actual free memory below 128 MiB; lower expert cache");
+        cuda_gdn_report_memory();
+    }
+};
+CudaQsaBank::CudaQsaBank(const std::vector<CudaQsaWeights>& w,float eps,float base,float scale)
+    :p(std::make_unique<Impl>(w,eps,base,scale)){}
+CudaQsaBank::~CudaQsaBank()=default;
+CudaQsaResult CudaQsaBank::step(size_t l,size_t pos,const std::vector<float>& x,bool trace){
+    using namespace qsa_cuda_detail;
+    auto& d=*p;
+    if(l>=d.layers.size()||pos>=CAP||x.size()!=NQ||d.layers[l]->used!=pos)
+        throw std::runtime_error("invalid CUDA QSA position or input");
+    auto& m=*d.layers[l];float* k=d.keys.p+l*CAP*KV;float* v=d.values.p+l*CAP*KV;
+    upload(d.dx,x);
+    m.q.run(d.dx.p,d.scratch.p,d.qgate.p);
+    m.k.run(d.dx.p,d.scratch.p,d.rawk.p);
+    m.v.run(d.dx.p,d.scratch.p,v+pos*KV);
+    norm_rope<<<HK,D>>>(d.rawk.p,m.kn,k+pos*KV,D,pos,d.eps,d.base);check(cudaGetLastError());
+    norm_rope<<<HQ,D>>>(d.qgate.p,m.qn,d.q.p,2*D,pos,d.eps,d.base);check(cudaGetLastError());
+    attention<<<HQ,D>>>(d.q.p,d.qgate.p,k,v,pos+1,d.scale,d.pre.p,d.gated.p);check(cudaGetLastError());
+    m.out.run(d.gated.p,d.scratch.p,d.dy.p);
+    CudaQsaResult r;r.output=read(d.dy.p,NQ);
+    if(trace){r.q=read(d.q.p,Q);r.pregate=read(d.pre.p,Q);r.gated=read(d.gated.p,Q);}
+    ++m.used;return r;
 }
 void cuda_gdn_report_memory(){
     size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
@@ -266,3 +410,4 @@ void cuda_gdn_initialize(){
     cuda_gdn_report_memory();
 }
 }
+
