@@ -322,6 +322,7 @@ struct Forward {
     std::array<std::unique_ptr<CudaGdnLayer>,L> gpu_gdn;
     bool gpu_state_only=false,gpu_projections_only=false;
     std::unique_ptr<CudaHeadProjection> gpu_head;
+    std::unique_ptr<CudaHcBank> gpu_hc;
 #endif
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
     std::unique_ptr<CudaExpertCache> gpu_experts;
@@ -332,7 +333,7 @@ struct Forward {
     ForwardProfile profile;
     size_t head_threads;
     TrunkProjectionPool trunk_pool;
-    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1,int expert_mib=-1,bool cuda_head=false):w(weights),g(model),
+    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1,int expert_mib=-1,bool cuda_head=false,bool cuda_hc=false):w(weights),g(model),
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
         cfg(hash_config(g)),hash(cfg),head_threads(threads),trunk_pool(trunk_threads) {
@@ -391,9 +392,36 @@ struct Forward {
             gpu_head=std::make_unique<CudaHeadProjection>(CudaGdnMatrixView{m.type,m.data,m.bytes,m.in,m.out});
         }
         std::cout<<"HEAD_DEVICE="<<(gpu_head?"CUDA":"CPU")<<std::endl;
+        if(cuda_hc){
+            if(!gpu_head)throw std::runtime_error("GPU HC requires GPU output head");
+            std::vector<CudaHcWeights> weights;
+            auto view=[](const DenseProjection& m){return CudaGdnMatrixView{m.type,m.data,m.bytes,m.in,m.out};};
+            for(size_t i=0;i<L;++i)for(const char* role:{"hc_attn","hc_ffn"}){
+                const auto p="blk."+std::to_string(i)+"."+role;
+                weights.push_back({view(w.hc_mat(p+"_down_inject.weight",C,R+4)),
+                                   view(w.hc_mat(p+"_up.weight",R,C)),
+                                   w.small(p+"_norm.weight",{C})});
+            }
+            gpu_hc=std::make_unique<CudaHcBank>(weights,eps);
+        }
+        std::cout<<"TRUNK_HC_DEVICE="<<(gpu_hc?"CUDA":"CPU")<<std::endl;
 #else
-        if(cuda_head)throw std::runtime_error("GPU head requires CUDA build");
+        if(cuda_head||cuda_hc)throw std::runtime_error("GPU head/HC requires CUDA build");
 #endif
+    }
+    HcMix trunk_mix(size_t i,bool ffn,const std::string& p,const Vec& x){
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+        if(gpu_hc){
+            auto v=gpu_hc->step(2*i+size_t(ffn),x);
+            HcMix r;r.has_inject=true;
+            std::copy_n(v.data()+N,4,r.inject.data());
+            v.resize(N);r.mixed=std::move(v);
+            return r;
+        }
+#else
+        (void)i;(void)ffn;
+#endif
+        return mix(w,p,x,eps,true);
     }
     Vec step(int32_t id,bool trace,Q4Trace& dump) {
         if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
@@ -425,7 +453,7 @@ struct Forward {
                 x=std::move(pr.output);
                 profile.mark(ForwardProfile::PLE);
             }
-            auto att=mix(w,p+"hc_attn",x,eps,true);Vec out;
+            auto att=trunk_mix(i,false,p+"hc_attn",x);Vec out;
             const std::string suffix="-"+std::to_string(i);
             dump.put(pos,"hc_mixed"+suffix,att.mixed);
             profile.mark(ForwardProfile::HC_ATTN);
@@ -500,7 +528,7 @@ struct Forward {
             }
             profile.mark(i%4==3?ForwardProfile::QSA:ForwardProfile::GDN);
             x=combine(x,out,att);
-            auto f=mix(w,p+"hc_ffn",x,eps,true);
+            auto f=trunk_mix(i,true,p+"hc_ffn",x);
             dump.put(pos,"hc_mixed"+suffix,f.mixed);
             profile.mark(ForwardProfile::HC_FFN);
             MoeExpert shared{w.mat(p+"ffn_gate_shexp.weight",N,F),w.mat(p+"ffn_up_shexp.weight",N,F),
@@ -699,9 +727,17 @@ int main(int argc,char** argv) {
 #if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
         if(head_control)throw std::runtime_error("GPU head comparison requires CUDA GDN/expert build");
 #endif
+        const char* hc_control=std::getenv("STRATA_Q4_PAIRED_HC_OUTPUT");
+        if(hc_control&&(!*hc_control||expert_mib<=0||greedy_tokens||policy!="Q8"||paired||serial||copy||trunk_serial||
+                        ephemeral||gdn_control||staging_control||head_control||std::string(hc_control)==argv[2]||
+                        std::ifstream(hc_control,std::ios::binary).good()))
+            throw std::runtime_error("GPU HC comparison requires fresh fixed-token paired cache run with Q8 HC");
+#if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
+        if(hc_control)throw std::runtime_error("GPU HC comparison requires CUDA GDN/expert build");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
             std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
@@ -716,7 +752,7 @@ int main(int argc,char** argv) {
             (void)borrow;
 #endif
             std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
-            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head);
+            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head,cuda_hc);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
             size_t evaluated=0;
@@ -790,7 +826,8 @@ int main(int argc,char** argv) {
         if(gdn_control)run(gdn_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",-1);
         if(staging_control)run(staging_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",0);
         if(head_control)run(head_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,false);
-        run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,head_control!=nullptr);
+        if(hc_control)run(hc_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,false);
+        run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,head_control||hc_control,hc_control!=nullptr);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
