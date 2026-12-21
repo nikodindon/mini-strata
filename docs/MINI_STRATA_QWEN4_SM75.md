@@ -302,6 +302,14 @@ Next isolation: optional `STRATA_Q4_CUDA_GDN_MODE=STATE_ONLY` performs QKVZ, bet
 STRATA_Q4_CUDA_GDN_MODE=STATE_ONLY bash tools/qwen4_probe_hybrid_gdn.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
 ```
 
+Desktop STATE_ONLY run `benchmarks/qwen4/state-only-gdn.xm9K4X`: all 30 recurrent layers, Q8 HC; 128 tokens complete. Free VRAM 3477 -> 3405 MiB (72 MiB delta vs 726 MiB FULL); forward 153.598 s (0.8333 tok/s, tracing included, load excluded). Top1 120/128, top10 1105/1280, KL mean 0.064643296/max 1.48715 (pos 49), min cosine 0.69789438. Residual coverage 5120/5120, last-layer mean NRMSE 0.19860054, worst 0.90963015 at pos 6 layer 32; router overlap 37984/40960. At layer 0 CPU inputs and QKVZ/beta-alpha are bit-exact 128/128; CUDA gated output NRMSE max 2.52569e-7, CPU output projection exact 123/128 with max NRMSE 6.47597e-5; HC FFN max NRMSE 0.000968457. State rounding alone can cross quantization boundaries. Compared to FULL, top1 improves but KL, top10 and residual metrics worsen; no serving or quality certification.
+
+Complementary isolation `PROJECTIONS_ONLY`: all three GDN projections run on CUDA while recurrent/convolution computation stays on the CPU reference graph. GPU recurrent buffers are not allocated (only minimal inactive placeholders). This completes the CPU/FULL/STATE_ONLY/PROJECTIONS_ONLY diagnostic matrix with original Q8 HC and identical token IDs. Trace comparison uses real propagated activations, not teacher forcing. No tolerance changes. Bridge control-flow/shape and mode-rejection tests passed with stub CUDA, and wrapper shell syntax passed. Actual NVCC build and hardware run pending.
+
+```sh
+STRATA_Q4_CUDA_GDN_MODE=PROJECTIONS_ONLY bash tools/qwen4_probe_hybrid_gdn.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
