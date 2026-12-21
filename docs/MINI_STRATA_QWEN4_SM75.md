@@ -569,6 +569,31 @@ User run `cuda-moe-profile.tpDwaF` on 8028f0e7c, GTX 1650 SUPER, IQ2_M, 1024 MiB
 
 Next compare CPU work on misses against GPU hits on the same recorded routes. Start with a shadow run that retains the GPU output, checks each CPU expert against it and measures worker dispatch, packing, transfer of result rows and wait time per layer. Separate promotion from execution so that skipping an upload does not silently change subsequent cache hits. Keep an all-GPU control. At 22 positions/s the step budget is 45.45 ms, a reduction of 21.12 ms. Even the measured upload plus miss compute intervals total only 17.40 ms. Also profile GDN (13.08 ms in controls) and batched expert kernels before projecting a sustained rate.
 
+### CPU miss shadow experiment
+
+Run in the Qwen4 checkout with the same model, reference and cache. Reserve about 610 MiB for five logit files plus build space.
+
+```bash
+cd /mnt/data/sda1/mini-strata-work/mini-strata-qwen4
+MODEL=/mnt/data/sda1/models/Qwen4-35B-A3B-IQ2_M.gguf
+STRATA_Q4_SHADOW_WORKERS=5 bash tools/qwen4_profile_cuda_router.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024 shadow
+```
+
+The verification pass records a mask of the actual misses for each of the 5120 layer visits. Controls and shadow passes check each mask against the live cache and compare all ordered route IDs. Only the two B passes create a persistent CPU pool (1–8 workers, default 5). Each CPU job handles one missed expert with the original quantized matrices, GGML CPU dots and the layer clamp. Jobs start before the GPU finish call. All GPU uploads, expert calculations, cache updates and ordered reductions remain enabled.
+
+The diagnostic reads back the eight unweighted GPU rows after finish, checks every missed row against the corresponding CPU result and reports exact row count, maximum absolute error, worst coordinate and RMSE. The additional CPU result upload goes to separate scratch. It measures a blocking packed copy without placement or reduction. CPU results never enter the logits. Full logit equality tests that the diagnostic preserved the GPU computation. It does not certify CPU equivalence.
+
+| Summary metric | Interpretation in ms per fixed position |
+|---|---|
+| cpu | Sum of layer wall times from dispatch start to last worker completion, including input copy and packing |
+| dispatch | Submission time included in cpu |
+| tail | Worker time extending past the full GPU finish call |
+| join | Observed host wait including wakeup, overlaps tail |
+| read | Diagnostic download of all eight GPU rows on layers with misses |
+| upload | Separate synchronized upload of compact CPU result rows |
+
+A short tail against the full GPU workload cannot predict overlap against hits alone. Use control_pos_s for throughput. Compare CPU time, numerical errors and result upload before testing actual substitution. The diagnostic B passes deliberately duplicate work. Real SM75 and Ryzen measurements pending.
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.

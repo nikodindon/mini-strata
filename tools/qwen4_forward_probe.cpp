@@ -18,6 +18,7 @@
 #error "CUDA expert diagnostic requires MoE graph and CUDA GDN builds"
 #endif
 #include "strata/qwen4/cuda_expert_bridge.hpp"
+#include "strata/qwen4/miss_shadow.hpp"
 #endif
 #ifdef STRATA_Q4_LLAMA_STATE_GRAPH
 #ifndef STRATA_Q4_LLAMA_DOT
@@ -349,6 +350,10 @@ struct Forward {
 #endif
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
     std::unique_ptr<CudaExpertCache> gpu_experts;
+    std::unique_ptr<MissShadow> shadow;
+    std::vector<unsigned>* masks=nullptr;
+    bool record_masks=false;
+    std::vector<float> gpu_rows;
     bool resident_moe=false;
 #endif
     std::array<ForwardQsaState,L> qsa;
@@ -630,8 +635,25 @@ struct Forward {
                         auto e=lookup(id);batch.push_back({unsigned(id),view(e.gate),view(e.up),view(e.down)});
                     }
                     if(resident_moe){
-                        r.output=gpu_experts->finish(unsigned(i),batch,opt(g,"qwen4exp.swiglu_clamp_exp",i),
-                                                      opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+                        const float limit=opt(g,"qwen4exp.swiglu_clamp_exp",i);
+                        const unsigned expected=masks&&!record_masks?masks->at(pos*L+i):0;
+                        if(shadow&&expected)shadow->submit(expected,batch,f.mixed,limit);
+                        r.output=gpu_experts->finish(unsigned(i),batch,limit,opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+                        if(shadow&&expected)shadow->join();
+                        if(masks){
+                            const unsigned actual=gpu_experts->last_miss_mask();
+                            if(record_masks)masks->push_back(actual);
+                            else if(expected!=actual)throw std::runtime_error("shadow cache decision changed");
+                        }
+                        if(shadow&&expected){
+                            auto t=std::chrono::steady_clock::now();
+                            gpu_experts->read_routed(gpu_rows);
+                            shadow->read_ms+=MissShadow::ms(t);
+                            shadow->compare(gpu_rows,pos,unsigned(i));
+                            t=std::chrono::steady_clock::now();
+                            gpu_experts->upload_shadow(shadow->rows);
+                            shadow->copy_ms+=MissShadow::ms(t);
+                        }
                         return r;
                     }
                     auto outputs=gpu_experts->step(unsigned(i),batch,f.mixed,opt(g,"qwen4exp.swiglu_clamp_exp",i));
@@ -849,10 +871,20 @@ int main(int argc,char** argv) {
         if(router_control)throw std::runtime_error("parallel router requires CUDA GDN/expert build");
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
-        const bool breakdown=mode&&std::string(mode)=="MOE";
+        const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
+        const bool breakdown=shadow_mode||(mode&&std::string(mode)=="MOE");
+        std::vector<unsigned> miss_masks;
+        unsigned workers=5;
+        if(shadow_mode){
+            if(const auto* v=std::getenv("STRATA_Q4_SHADOW_WORKERS")){
+                if(std::strlen(v)!=1||*v<'1'||*v>'8')throw std::runtime_error("shadow workers must be 1..8");
+                workers=unsigned(*v-'0');
+            }
+        }
+        (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA or MOE");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -880,9 +912,16 @@ int main(int argc,char** argv) {
                 routes.reserve(ids.size()*40*8);
                 f.route_log=&routes;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
-                if(timed)f.gpu_experts->enable_moe_timing();
+                if(shadow_mode){
+                    f.masks=&miss_masks;
+                    f.record_masks=residual==ResidualMode::Verify;
+                    if(timed){
+                        f.shadow=std::make_unique<MissShadow>(workers);
+                        f.gpu_experts->prepare_shadow_upload();
+                    }
+                }else if(timed)f.gpu_experts->enable_moe_timing();
 #endif
-                std::cout<<"MOE_EVENTS="<<int(timed)<<std::endl;
+                std::cout<<"MOE_EVENTS="<<int(timed&&!shadow_mode)<<std::endl;
             }
             f.profile.split_residual=mode!=nullptr;
             f.residual_mode=ab?residual:(mode?ResidualMode::Native:ResidualMode::Default);
@@ -951,6 +990,22 @@ int main(int argc,char** argv) {
             if(mode)std::cout<<"RESIDUAL_TIMING step_s="<<step_time<<" write_s="<<write_time<<" argmax_s="<<argmax_time
                              <<" verified="<<f.verified<<std::endl;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+            if(shadow_mode){
+                if(miss_masks.size()!=evaluated*40)throw std::runtime_error("incomplete shadow masks");
+                std::cout<<"SHADOW_MASKS="<<miss_masks.size()<<" enabled="<<int(timed)<<std::endl;
+                if(f.shadow){
+                    const auto& s=*f.shadow;
+                    if(!s.values)throw std::runtime_error("no shadow rows");
+                    std::cout<<"SHADOW_ROWS workers="<<s.workers()<<" batches="<<s.batches<<" late="<<s.late
+                        <<" misses="<<s.misses<<" exact="<<s.exact<<" values="<<s.values
+                        <<" max_abs="<<s.max_abs<<" rmse="<<std::sqrt(s.squared/s.values)
+                        <<" worst_pos="<<s.worst_pos<<" layer="<<s.worst_layer<<" expert="<<s.worst_id
+                        <<" lane="<<s.worst_lane<<std::endl;
+                    std::cout<<"SHADOW_MS_POS cpu="<<s.cpu_ms/evaluated<<" dispatch="<<s.dispatch_ms/evaluated
+                        <<" tail="<<s.tail_ms/evaluated<<" join="<<s.wait_ms/evaluated
+                        <<" read="<<s.read_ms/evaluated<<" upload="<<s.copy_ms/evaluated<<std::endl;
+                }
+            }
             if(f.gpu_experts)f.gpu_experts->report(evaluated);
 #endif
 #ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL

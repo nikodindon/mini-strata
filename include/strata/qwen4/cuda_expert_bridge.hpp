@@ -34,6 +34,10 @@ public:
     std::vector<float> finish(unsigned layer,const std::vector<CudaExpertView>& experts,
                               float clamp,float shared_clamp);
     void enable_moe_timing();
+    unsigned last_miss_mask()const;
+    void read_routed(std::vector<float>& rows)const;
+    void prepare_shadow_upload();
+    void upload_shadow(const std::vector<float>& rows);
     void report(size_t tokens)const;
 };
 }

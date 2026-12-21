@@ -34,7 +34,28 @@ def moe_profile(field, log, timed):
     return cache, values
 
 
-def summarize(run, moe=False):
+def shadow_profile(field, log, active, misses):
+    field(f"SHADOW_MASKS=5120 enabled={int(active)}$")
+    if not active:
+        require("SHADOW_ROWS " not in log and "SHADOW_MS_POS " not in log, "unexpected CPU shadow work")
+        return {}
+    row = field(r"SHADOW_ROWS workers=([1-8]) batches=(\d+) late=(\d+) misses=(\d+) exact=(\d+) "
+                r"values=(\d+) max_abs=(\S+) rmse=(\S+) worst_pos=(\d+) layer=(\d+) expert=(\d+) lane=(\d+)$")
+    workers, batches, late, observed, exact, count = map(int, row[:6])
+    require(observed == misses and count == misses * 2048 and exact <= misses, "shadow row count")
+    require(0 < batches <= 5120 and batches <= misses <= 8*batches and late <= batches, "shadow batches")
+    require(all(int(v) < limit for v, limit in zip(row[8:], (128, 40, 256, 2048))), "invalid shadow location")
+    times = field(r"SHADOW_MS_POS cpu=(\S+) dispatch=(\S+) tail=(\S+) join=(\S+) read=(\S+) upload=(\S+)$")
+    metrics = list(map(float, (*row[6:8], *times)))
+    require(all(math.isfinite(x) and x >= 0 for x in metrics), "invalid CPU comparison")
+    require(metrics[1] <= metrics[0] and metrics[2] > 0 and metrics[4] <= metrics[2], "inconsistent CPU metrics")
+    print(f"CPU_SHADOW workers={workers} rows_exact={exact}/{misses} late_batches={late}/{batches} "
+          f"max_abs={row[6]} rmse={row[7]} worst_pos={row[8]} layer={row[9]} expert={row[10]} lane={row[11]}")
+    return dict(zip(("cpu", "dispatch", "tail", "join", "read", "upload"), metrics[2:]))
+
+
+def summarize(run, moe=False, shadow=False):
+    moe = moe or shadow
     ids = (run / "tokens.ids").read_text().split()
     passes = (run / "forward.log").read_text().split("FORWARD_RUN_BEGIN ")[1:]
     require(len(ids) == 128 and len(passes) == 5, "expected 128 IDs and five passes")
@@ -75,13 +96,15 @@ def summarize(run, moe=False):
         timed = i in (2, 3)
         label = mode
         if moe:
-            cache, values = moe_profile(field, log, timed)
+            cache, values = moe_profile(field, log, timed and not shadow)
+            if shadow:
+                values = shadow_profile(field, log, timed, int(cache[2]))
             if reference is None:
                 reference = cache
             require(cache == reference, "cache activity differs between passes")
             if timed:
                 samples.append(values)
-            label = "EVENTS" if timed else "CONTROL"
+            label = ("SHADOW" if shadow else "EVENTS") if timed else "CONTROL"
         if i:
             steps[int(timed)].append(step)
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
@@ -89,16 +112,23 @@ def summarize(run, moe=False):
     a, b = map(statistics.mean, steps)
     print("RESIDUAL_BIT_EXACT=PASS checks=10240 FULL_LOGITS_BIT_EXACT=PASS passes=5")
     if moe:
-        print(f"MOE_ABBA control_pos_s={128/a:.4f} events_pos_s={128/b:.4f} time_overhead_pct={(b/a-1)*100:.2f}")
+        if shadow:
+            print(f"SHADOW_ABBA control_pos_s={128/a:.4f} diagnostic_pos_s={128/b:.4f} overhead_pct={(b/a-1)*100:.2f}")
+        else:
+            print(f"MOE_ABBA control_pos_s={128/a:.4f} events_pos_s={128/b:.4f} time_overhead_pct={(b/a-1)*100:.2f}")
         print(f"ORDERED_ROUTES=PASS hits={reference[1]} misses={reference[2]} "
               f"upload_mib_pos={int(reference[5])/128/2**20:.3f}")
         for key in samples[0]:
             x, y = (sample[key] for sample in samples)
             print(f"{key} ms_pos={(x+y)/2:.5f} B1={x:.5f} B2={y:.5f}")
+        if shadow:
+            print("CPU outputs are diagnostic only. GPU produced every logit. CPU timings overlap the full GPU finish.")
+            return
         print("Stream intervals include possible gaps. Host API waits overlap GPU work. Do not sum them.")
         return
     print(f"FIXED_INPUT graph_pos_s={128/a:.4f} native_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f}")
 
 
 if __name__ == "__main__":
-    summarize(Path(sys.argv[1]), len(sys.argv) > 2 and sys.argv[2] == "moe")
+    mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
+    summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow")

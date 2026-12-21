@@ -269,11 +269,14 @@ struct CudaExpertCache::Impl {
     ExpertCodebooks books;
     std::unique_ptr<expert_cuda_detail::ResidentMoe> resident;
     std::unique_ptr<expert_cuda_detail::MoeTiming> timing;
+    unsigned miss_mask=0;
+    std::unique_ptr<Device<float>> shadow_scratch;
     uint64_t staging_misses=0,staging_bytes=0,layers=0;
     double seconds=0;
     explicit Impl(size_t mib):budget(mib),bytes(expert_cuda_detail::arena_size(mib)),index(bytes),arena(bytes){}
     void run_routed(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
         auto& a=*this;
+        miss_mask=0;
         using Timing=expert_cuda_detail::MoeTiming;
         if(timing)timing->begin(Timing::Pack);
         launch_pack(15,a.input.p,expert_cuda_detail::N,a.packed_input.p);
@@ -290,6 +293,7 @@ struct CudaExpertCache::Impl {
             else{++a.staging_misses;a.staging_bytes+=bytes;}
             auto* g=a.arena.p+off;auto* u=g+e.gate.bytes;auto* d=u+e.up.bytes;
             if(!hit){
+                miss_mask|=1u<<j;
                 if(timing)timing->begin(Timing::Upload);
                 // Default stream orders overwrite/eviction after earlier reads.
                 // Source pointers refer to immutable resident host weights.
@@ -337,6 +341,20 @@ void CudaExpertCache::enable_resident_moe(const std::vector<CudaResidentMoeWeigh
     if(parallel)expert_cuda_detail::router_self_test();
     p->resident=std::make_unique<expert_cuda_detail::ResidentMoe>(weights,parallel);
     std::cout<<"CUDA_ROUTER_MODE="<<(parallel?"WARP_PARALLEL":"SERIAL")<<std::endl;
+}
+unsigned CudaExpertCache::last_miss_mask()const{return p->miss_mask;}
+void CudaExpertCache::read_routed(std::vector<float>& rows)const{
+    rows.resize(expert_cuda_detail::K*expert_cuda_detail::N);
+    check(cudaMemcpy(rows.data(),p->output.p,rows.size()*sizeof(float),cudaMemcpyDeviceToHost));
+}
+void CudaExpertCache::prepare_shadow_upload(){
+    p->shadow_scratch=std::make_unique<Device<float>>(expert_cuda_detail::K*expert_cuda_detail::N);
+}
+void CudaExpertCache::upload_shadow(const std::vector<float>& rows){
+    if(!p->shadow_scratch||rows.empty()||rows.size()>expert_cuda_detail::K*expert_cuda_detail::N)
+        throw std::logic_error("invalid shadow upload");
+    check(cudaMemcpy(p->shadow_scratch->p,rows.data(),rows.size()*sizeof(float),cudaMemcpyHostToDevice));
+    check(cudaStreamSynchronize(0));
 }
 void CudaExpertCache::enable_moe_timing(){
     if(!p->resident||p->layers||p->timing)throw std::runtime_error("expected a fresh resident MoE");
