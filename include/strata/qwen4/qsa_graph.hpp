@@ -64,7 +64,7 @@ public:
         }
         auto* graph=ggml_new_graph(c);
         for(auto* a:gated)ggml_build_forward_expand(graph,a);
-        if(ggml_graph_compute_with_ctx(c,graph,6)!=GGML_STATUS_SUCCESS)throw std::runtime_error("QSA graph compute failed");
+        if(compute_graph(c,graph)!=GGML_STATUS_SUCCESS)throw std::runtime_error("QSA graph compute failed");
         for(size_t h=0;h<W::H;++h){
             auto a=get(pre[h]),b=get(gated[h]);
             r.pregate.insert(r.pregate.end(),a.begin(),a.end());r.gated.insert(r.gated.end(),b.begin(),b.end());
