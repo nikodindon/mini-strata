@@ -3,6 +3,7 @@
 #ifdef STRATA_Q4_LLAMA_DOT
 #include "hyper_connection.hpp"
 #include <memory>
+#include <cstdint>
 namespace strata::qwen4 {
 namespace hc_graph_detail {
 struct Context {
@@ -17,10 +18,38 @@ inline ggml_tensor* f32(ggml_context* c,const std::vector<float>& data,size_t n,
     if(ggml_nbytes(t)!=data.size()*sizeof(float))throw std::runtime_error("HC graph F32 size");
     std::memcpy(t->data,data.data(),ggml_nbytes(t));return t;
 }
+// Diagnostic opt-in: borrow an aligned, immutable resident weight for read-only
+// mul_mat nodes. The Resident owns the storage until all graph contexts die.
+// Only the tensor metadata lives in the graph arena; all activations still
+// allocate normally. Do not use this for in-place operations or GPU backends.
+struct WeightAccess {
+    bool borrow=false;
+    uint64_t borrowed_bytes=0,copied_bytes=0,borrowed_tensors=0,copied_tensors=0;
+};
+inline thread_local WeightAccess weight_access;
+inline ggml_tensor* resident_weight(ggml_context* c,uint32_t type,size_t in,size_t out,
+                                    const uint8_t* data,size_t bytes) {
+    if(!data||!bytes||!in||!out||ggml_get_no_alloc(c))
+        throw std::runtime_error("invalid resident graph weight");
+    // Match the normal GGML arena alignment; unaligned views use the original copy path.
+    const bool borrow=weight_access.borrow&&(reinterpret_cast<uintptr_t>(data)%16==0);
+    if(borrow)ggml_set_no_alloc(c,true);
+    auto* t=ggml_new_tensor_2d(c,static_cast<ggml_type>(type),in,out);
+    if(borrow)ggml_set_no_alloc(c,false);
+    if(!t||ggml_nbytes(t)!=bytes)throw std::runtime_error("resident graph weight size");
+    if(borrow){
+        if(t->data)throw std::runtime_error("unexpected allocated borrowed tensor");
+        t->data=const_cast<uint8_t*>(data);
+        ++weight_access.borrowed_tensors;weight_access.borrowed_bytes+=bytes;
+    }else{
+        if(!t->data)throw std::runtime_error("missing copied weight storage");
+        std::memcpy(t->data,data,bytes);
+        ++weight_access.copied_tensors;weight_access.copied_bytes+=bytes;
+    }
+    return t;
+}
 inline ggml_tensor* weight(ggml_context* c,const HcMatrix& m) {
-    auto* t=ggml_new_tensor_2d(c,static_cast<ggml_type>(m.type),m.in,m.out);
-    if(ggml_nbytes(t)!=m.bytes)throw std::runtime_error("HC graph quant weight size");
-    std::memcpy(t->data,m.data,m.bytes);return t;
+    return resident_weight(c,m.type,m.in,m.out,m.data,m.bytes);
 }
 inline std::vector<float> get(const ggml_tensor* t){
     if(t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t))throw std::runtime_error("HC graph output shape");
