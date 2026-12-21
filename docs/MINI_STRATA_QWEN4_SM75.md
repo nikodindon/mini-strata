@@ -274,6 +274,14 @@ Real hybrid trace summary recovered: residual coverage 5120/5120, last layer mea
 python3 tools/qwen4_locate_hybrid_drift.py benchmarks/qwen4/hybrid-gdn.1xdkJ8 benchmarks/qwen4/text128.I2miJt
 ```
 
+Stage-level hybrid trace result (desktop, real 128-token prefix): layer 0 HC attention was numerically exact at all 128 positions. At position 1 GDN projection NRMSE was 1.877e-7 but HC FFN mix NRMSE was 0.00171776, router 0.000782326, FFN output 0.0054693 and final residual 0.00467598. At pos 0 layer 7, QSA projection NRMSE was 6.873e-7 but HC FFN NRMSE 0.001228 and residual 0.001259. These observations suggest sensitivity at a quantized HC activation boundary; they do not prove which quantizer or exclude a graph mismatch.
+
+Added selective two-trace HC replay to `tools/qwen4_replay_probe.cpp` (build with `STRATA_Q4_LLAMA_DOT` and GGML CPU/base as before). Reconstructs HC attention/FFN for both traces and checks bitwise reconstruction, reports down/up packed integer/scale differences and swaps only attention output or incoming residual/inject. Reads selected records at layer 0 positions 0,1,2,9,69,117 and layer 7 position 0; only HC weights are accessed in the mapped GGUF. Standalone selective trace-reader fixture passed (including truncated skipped payload rejection); HC replay function syntax checked with stub declarations, full GGML build and real-model replay pending desktop. No math, thresholds, or inference-path defaults changed.
+
+```sh
+/tmp/q4-replay "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace --hc-boundary benchmarks/qwen4/hybrid-gdn.1xdkJ8/hybrid.f32.trace
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
