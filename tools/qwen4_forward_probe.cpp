@@ -297,22 +297,43 @@ public:
 };
 struct ForwardProfile {
     using Clock=std::chrono::steady_clock;
-    enum Stage{EMBED,PLE,HC_ATTN,GDN,QSA,HC_FFN,MOE,RESIDUAL,HC_HEAD,LOGITS,COUNT};
+    enum Stage{EMBED,PLE,HC_ATTN,GDN,QSA,HC_FFN,MOE,RESIDUAL,HC_HEAD,LOGITS,COMBINE_ATTN,COMBINE_FFN,COUNT};
     bool enabled=std::getenv("STRATA_Q4_PROFILE")&&std::string(std::getenv("STRATA_Q4_PROFILE"))=="1";
+    bool split_residual=false;
     std::array<double,COUNT> seconds{};
     Clock::time_point last;
     void begin(){if(enabled)last=Clock::now();}
     void mark(Stage stage){if(enabled){auto now=Clock::now();seconds[stage]+=std::chrono::duration<double>(now-last).count();last=now;}}
     void report(size_t tokens)const{
         if(!enabled)return;
-        const char* names[]={"embedding","ple","hc_attention","gdn","qsa","hc_ffn","moe","residual","hc_head","logits"};
+        const char* names[]={"embedding","ple","hc_attention","gdn","qsa","hc_ffn","moe","residual","hc_head","logits","combine_attn","combine_ffn"};
         double total=0;for(double v:seconds)total+=v;
-        for(size_t i=0;i<COUNT;++i)
+        for(size_t i=0;i<(split_residual?COUNT:COMBINE_ATTN);++i)
             std::cout<<"PROFILE stage="<<names[i]<<" seconds="<<seconds[i]<<" ms_per_token="<<1000*seconds[i]/tokens<<" percent="<<(total?100*seconds[i]/total:0)<<'\n';
         std::cout<<"PROFILE_TOTAL tokens="<<tokens<<" seconds="<<total<<" tok_s="<<tokens/total<<std::endl;
     }
 };
+enum class ResidualMode { Default, Native, Verify };
 struct Forward {
+    ResidualMode residual_mode=ResidualMode::Default;
+    size_t verified=0;
+    Vec residual(const Vec& x,const Vec& block,const HcMix& mix,size_t layer,bool ffn){
+        if(residual_mode==ResidualMode::Default)return combine(x,block,mix);
+        auto y=hc_combine_exact(x,block,mix);
+        if(residual_mode==ResidualMode::Verify){
+            auto ref=combine(x,block,mix);
+            if(y.size()!=ref.size())throw std::runtime_error("residual size mismatch");
+            for(size_t j=0;j<y.size();++j){
+                if(!std::isfinite(y[j])||std::memcmp(&y[j],&ref[j],sizeof(float))){
+                    std::cerr<<"RESIDUAL_MISMATCH pos="<<pos<<" layer="<<layer<<" side="<<(ffn?"ffn":"attn")
+                             <<" index="<<j<<" graph="<<std::hexfloat<<ref[j]<<" native="<<y[j]<<std::endl;
+                    throw std::runtime_error("residual parity failed");
+                }
+            }
+            ++verified;
+        }
+        return y;
+    }
     const Resident& w; const GgufFile& g;
     float eps,scale,renorm;
     PleHashConfig cfg;PleHash hash;
@@ -581,7 +602,8 @@ struct Forward {
                 dump.put(pos,"attn_output"+suffix,out);
             }
             profile.mark(i%4==3?ForwardProfile::QSA:ForwardProfile::GDN);
-            x=combine(x,out,att);
+            x=residual(x,out,att,i,false);
+            if(profile.split_residual)profile.mark(ForwardProfile::COMBINE_ATTN);
             auto f=trunk_mix(i,true,p+"hc_ffn",x);
             dump.put(pos,"hc_mixed"+suffix,f.mixed);
             profile.mark(ForwardProfile::HC_FFN);
@@ -630,7 +652,8 @@ struct Forward {
             dump.put(pos,"ffn_moe_topk"+suffix,Vec(m.route.ids.begin(),m.route.ids.end()));
             dump.put(pos,"ffn_out"+suffix,m.output);
             profile.mark(ForwardProfile::MOE);
-            x=combine(x,m.output,f);
+            x=residual(x,m.output,f,i,true);
+            if(profile.split_residual)profile.mark(ForwardProfile::COMBINE_FFN);
             dump.put(pos,"l_last"+suffix,x);
             double ss=0;for(float v:x){if(!std::isfinite(v))throw std::runtime_error("nonfinite residual "+p);ss+=double(v)*v;}
             if(trace)std::cout<<"LAYER "<<i<<" rms="<<std::sqrt(ss/x.size())<<std::endl;
@@ -823,9 +846,16 @@ int main(int argc,char** argv) {
 #if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
         if(router_control)throw std::runtime_error("parallel router requires CUDA GDN/expert build");
 #endif
+        const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
+        const bool ab=mode&&std::string(mode)=="ABBA";
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE or ABBA");
+        if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
+#ifndef STRATA_Q4_LLAMA_HC_GRAPH
+        if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false,ResidualMode residual=ResidualMode::Default){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
             std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
@@ -841,6 +871,11 @@ int main(int argc,char** argv) {
 #endif
             std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
             Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head,cuda_hc,cuda_qsa,cuda_moe,parallel_router);
+            f.profile.split_residual=mode!=nullptr;
+            f.residual_mode=ab?residual:(mode?ResidualMode::Native:ResidualMode::Default);
+            if(mode)std::cout<<"RESIDUAL_MODE="<<(f.residual_mode==ResidualMode::Verify?"VERIFY":
+                f.residual_mode==ResidualMode::Native?"NATIVE":"GRAPH")<<std::endl;
+            double step_time=0,write_time=0,argmax_time=0;
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
             size_t evaluated=0;
@@ -849,9 +884,16 @@ int main(int argc,char** argv) {
                 auto start=std::chrono::steady_clock::now();
                 auto logits=f.step(id,i==0,dump);
                 if(greedy_tokens)for(float v:logits)if(!std::isfinite(v))throw std::runtime_error("nonfinite greedy logit");
+                const auto returned=mode?ForwardProfile::Clock::now():start;
                 out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
                 if(!out)throw std::runtime_error("cannot write logits");
+                const auto written=mode?ForwardProfile::Clock::now():start;
                 size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
+                if(mode){
+                    step_time+=std::chrono::duration<double>(returned-start).count();
+                    write_time+=std::chrono::duration<double>(written-returned).count();
+                    argmax_time+=std::chrono::duration<double>(ForwardProfile::Clock::now()-written).count();
+                }
                 std::cout<<"TOKEN pos="<<i<<" id="<<id<<" argmax="<<best<<" logit="<<logits[best]
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
                 return int32_t(best);
@@ -887,6 +929,8 @@ int main(int argc,char** argv) {
                          <<" finish="<<(stopped?"eos":"budget")<<std::endl;
             }
             f.profile.report(evaluated);
+            if(mode)std::cout<<"RESIDUAL_TIMING step_s="<<step_time<<" write_s="<<write_time<<" argmax_s="<<argmax_time
+                             <<" verified="<<f.verified<<std::endl;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
             if(f.gpu_experts)f.gpu_experts->report(evaluated);
 #endif
@@ -917,10 +961,24 @@ int main(int argc,char** argv) {
         if(hc_control)run(hc_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,false);
         if(qsa_control)run(qsa_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,false);
         if(moe_control)run(moe_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,false);
-        if(router_control)run(router_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,true,false);
-        run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,
-            head_control||hc_control||qsa_control||moe_control||router_control,hc_control||qsa_control||moe_control||router_control,
-            qsa_control||moe_control||router_control,moe_control||router_control,router_control!=nullptr);
+        if(ab){
+            // One resident load, fresh model state and expert cache on every pass.
+            const std::string base=argv[2];
+            const std::string paths[]={base+".verify",router_control,base,base+".b2",base+".a2"};
+            for(const auto& path:paths)
+                if(std::ifstream(path).good()||std::count(std::begin(paths),std::end(paths),path)>1)
+                    throw std::runtime_error("ABBA needs five fresh distinct output paths");
+            const ResidualMode modes[]={ResidualMode::Verify,ResidualMode::Default,ResidualMode::Native,
+                                        ResidualMode::Native,ResidualMode::Default};
+            for(size_t i=0;i<5;++i)
+                run(paths[i].c_str(),false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",
+                    expert_mib,true,true,true,true,true,modes[i]);
+        }else{
+            if(router_control)run(router_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,true,false);
+            run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,
+                head_control||hc_control||qsa_control||moe_control||router_control,hc_control||qsa_control||moe_control||router_control,
+                qsa_control||moe_control||router_control,moe_control||router_control,router_control!=nullptr);
+        }
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else

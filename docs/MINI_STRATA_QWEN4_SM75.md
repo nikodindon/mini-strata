@@ -507,6 +507,21 @@ Parallel stages total 81.26 ms/position. MoE takes 31.01, leaving 50.25 ms even 
 3. Replay the same routes. Compare existing uploads, CPU misses overlapping GPU hits, and a capped CPU share with selective uploads. Start with fixed placement, then test promotion. Use separate scratch and completion events before slot reuse. Record CPU wait, copy time, GPU time, overlap, per-layer misses, bytes, VRAM and page faults. Keep the fastest correct wall time even if its hit rate is lower.
 4. Measure device argmax with deterministic ties separately from full-logit validation. Check greedy IDs, reset and replay. Run at least five timed repetitions after warm-up, alternate order, report median and p95 latency. Compare to the reported llama.cpp 20–22 tok/s with the same model, IDs, context, KV types, sampler and output policy. Record both commits and clocks. Use a short shared test first, then PP512/TG128 only after lifting the QSA limit. Keep 128K/262K qualification separate.
 
+### Opt-in CPU residual experiment
+
+Run from the repository root with the same model and 128-ID reference as the router pair. Reserve about 610 MiB for five logit files plus build space.
+
+```bash
+MODEL=/mnt/data/sda1/models/Qwen4-35B-A3B-IQ2_M.gguf
+bash tools/qwen4_profile_cuda_router.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1024 residual
+```
+
+The fifth argument selects the residual experiment. Omitting it retains the serial vs parallel router benchmark. The forward probe also accepts `STRATA_Q4_RESIDUAL=NATIVE` to replace only the two residual combines per layer. The native implementation mirrors GGML's sigmoid formula and stores the rounded product before adding the residual.
+
+The harness first compares synthetic vectors against the linked GGML. With `STRATA_Q4_RESIDUAL=ABBA` it loads the model once and uses the parallel router for every pass. A verification pass checks all 10,240 combines against GGML and reports the first mismatch. Four fresh runs follow in graph, native, native, graph order. The summary requires identical input IDs and byte-identical full logits across all five files. It reports step throughput separately from writes and argmax. The final llama.cpp top-1 score measures a separate reference difference. These fixed positions do not qualify free generation.
+
+Local CPU test on AMD EPYC 9V74, GCC 14, llama.cpp b12974 (72a780e), -O3 -march=native, five runs. All 657,920 synthetic float values matched per run. Median elapsed time for 80 width-2048 combines was 8.48 ms with GGML and 0.175 ms native. This isolated microbenchmark does not predict Ryzen or end-to-end speed. SM75 execution with the real model remains pending.
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.

@@ -106,5 +106,21 @@ inline std::vector<float> hc_combine(const std::vector<float>& residual,
     }
     return out;
 }
+// Match GGML's sigmoid, scale, multiply, add order. The intermediate
+// product must round to float before addition, even with -march=native.
+inline std::vector<float> hc_combine_exact(const std::vector<float>& residual,
+                                            const std::vector<float>& block,
+                                            const HcMix& mix) {
+    if(!mix.has_inject || block.empty() || residual.size()%4 || residual.size()/4!=block.size())
+        throw std::invalid_argument("invalid HC residual combine");
+    std::vector<float> out(residual.size());
+    for(size_t s=0;s<4;++s) {
+        const float w=2.f*(1.f/(1.f+std::exp(-mix.inject[s])));
+        float* row=out.data()+s*block.size();
+        for(size_t j=0;j<block.size();++j) row[j]=block[j]*w;
+        for(size_t j=0;j<block.size();++j) row[j]=residual[s*block.size()+j]+row[j];
+    }
+    return out;
+}
 } // namespace strata::qwen4
 
