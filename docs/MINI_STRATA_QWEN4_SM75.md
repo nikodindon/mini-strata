@@ -245,12 +245,22 @@ The standalone probe at `7f99bde` assembles the qualified kernels in `include/st
 
 Mean 0.479991 ms/token/layer. This is measured device chain time, excluding diagnostic downloads and reference checks. Upstream gated max absolute error <=1.43051e-06; final projected max absolute error 0.00298497 (layer 10). First out-of-tolerance positions: 9, 99, 17. First changed-code positions: 69, 99, 17, respectively; the earlier layer-0 failure suggests FP16 scale rounding can also contribute. These observations motivate isolation rather than relaxation of thresholds.
 
-Commit `cb9368bc` adds untimed counterfactual projections: reference gated input packed and projected entirely on GPU, actual codes with reference scales, reference codes with actual scales, and reconstruction of their combined perturbation. Reports per-position violations and failures with identical packs. Diagnostic metrics do not replace the strict chain qualification; original tolerances, device operation order and output reset/replay are unchanged. Retest pending.
+Commit `cb9368bc` adds untimed counterfactual projections: reference gated input packed and projected entirely on GPU, actual codes with reference scales, reference codes with actual scales, and reconstruction of their combined perturbation. Reports per-position violations and failures with identical packs. Diagnostic metrics do not replace the strict chain qualification; original tolerances, device operation order and output reset/replay are unchanged. Desktop retest: reference isolation PASS on all three layers (786,432 output values, zero outside tolerance). No violating position had identical packs. Only 7/384 layer-token positions failed the unchanged chain gate. Layer 0: codes-only 430 outside, scales-only 184 outside; layer 1: 855 and 0; layer 10: 989 and 0. Combined perturbation reconstruction passed (max absolute difference <=1.19209e-07). Strict chain remains FAIL, reset/replay PASS 3/3. Measured chain times 0.574909, 0.489284 and 0.403528 ms/token/layer. These controlled results attribute the observed projection amplification to activation repacking differences rather than a demonstrated error in the isolated native pack/dot operators.
 
 ```sh
 nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude tools/qwen4_cuda_gdn_chain_probe.cu -o /tmp/q4-cuda-gdn-chain
 /tmp/q4-cuda-gdn-chain "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace
 ```
+
+### Hybrid full-forward propagation diagnostic (pending desktop run)
+
+The optional `STRATA_Q4_CUDA_GDN_CHAIN` build of the CPU diagnostic replaces the first N recurrent layers (default 30) with the native CUDA chain, including input and output projections, packing, recurrent state and convolution history. All weights are first loaded eagerly into RAM by the existing reference runner; selected GDN weights are then duplicated in VRAM for this diagnostic. Other operations retain the exact CPU reference graph path. No teacher-forced intermediate activation is used and no automatic unsupported-type fallback is allowed. The only forced input is the same 128-token sequence. There is no requirement of GPU bitwise equivalence, and no new tolerance or PASS criterion has been introduced. The unchanged CPU and isolated CUDA gates remain separate. This does not yet test indexed long-context attention, free-running generation, API, or final performance. GPU raw convolution trace is omitted; residual, router, gated and final logit comparisons remain available.
+
+```sh
+bash tools/qwen4_probe_hybrid_gdn.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
+```
+
+Creates a fresh `benchmarks/qwen4/hybrid-gdn.XXXXXX` directory, reports its path and saves config, forward, parity and summary logs. Optional final argument 0..30 allows diagnosing propagation from only the first N recurrent layers (0 is CPU-only control). The script reuses the saved reference and does not reload llama.cpp. No CUDA execution verified yet. Keep short-context F32 CPU reference configuration unchanged while evaluating this step.
 
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
