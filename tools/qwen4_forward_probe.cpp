@@ -327,6 +327,7 @@ struct Forward {
 #endif
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
     std::unique_ptr<CudaExpertCache> gpu_experts;
+    bool resident_moe=false;
 #endif
     std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
@@ -334,7 +335,7 @@ struct Forward {
     ForwardProfile profile;
     size_t head_threads;
     TrunkProjectionPool trunk_pool;
-    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1,int expert_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false):w(weights),g(model),
+    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1,size_t trunk_threads=1,int expert_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false):w(weights),g(model),
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
         cfg(hash_config(g)),hash(cfg),head_threads(threads),trunk_pool(trunk_threads) {
@@ -428,6 +429,26 @@ struct Forward {
         std::cout<<"QSA_DEVICE="<<(gpu_qsa?"CUDA_SHORT_DENSE":"CPU")<<std::endl;
 #else
         if(cuda_head||cuda_hc||cuda_qsa)throw std::runtime_error("GPU head/HC requires CUDA build");
+#endif
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+        if(cuda_moe){
+            if(!gpu_experts||!cuda_qsa)throw std::runtime_error("resident MoE requires CUDA experts and QSA");
+            std::vector<CudaResidentMoeWeights> weights;
+            auto view=[](const DenseProjection& m){return CudaExpertMatrix{m.type,m.data,m.bytes,m.in,m.out};};
+            for(size_t i=0;i<L;++i){
+                const auto p="blk."+std::to_string(i)+".";
+                weights.push_back({view(w.mat(p+"ffn_gate_inp.weight",N,E)),
+                    view(w.mat(p+"ffn_gate_inp_shexp.weight",N,1)),
+                    view(w.mat(p+"ffn_gate_shexp.weight",N,F)),
+                    view(w.mat(p+"ffn_up_shexp.weight",N,F)),
+                    view(w.mat(p+"ffn_down_shexp.weight",F,N))});
+            }
+            gpu_experts->enable_resident_moe(weights);
+            resident_moe=true;
+        }
+        std::cout<<"MOE_DEVICE="<<(resident_moe?"CUDA_RESIDENT":"CPU_ROUTER_SHARED")<<std::endl;
+#else
+        if(cuda_moe)throw std::runtime_error("resident MoE requires CUDA expert build");
 #endif
     }
     HcMix trunk_mix(size_t i,bool ffn,const std::string& p,const Vec& x){
@@ -572,11 +593,21 @@ struct Forward {
                 if(gpu_experts){
                     const auto router=w.mat(p+"ffn_gate_inp.weight",N,E);
                     const auto shared_gate=w.mat(p+"ffn_gate_inp_shexp.weight",N,1);
-                    MoeResult r;r.route=moe_route_graph(router,f.mixed,8,scale,renorm);
+                    MoeResult r;
+                    if(resident_moe){
+                        auto route=gpu_experts->route(unsigned(i),f.mixed,scale,renorm);
+                        r.route.ids.assign(route.ids.begin(),route.ids.end());
+                        r.route.probs=std::move(route.probs);
+                    }else r.route=moe_route_graph(router,f.mixed,8,scale,renorm);
                     std::vector<CudaExpertView> batch;
                     auto view=[](const DenseProjection& a){return CudaExpertMatrix{a.type,a.data,a.bytes,a.in,a.out};};
                     for(auto id:r.route.ids){
                         auto e=lookup(id);batch.push_back({unsigned(id),view(e.gate),view(e.up),view(e.down)});
+                    }
+                    if(resident_moe){
+                        r.output=gpu_experts->finish(unsigned(i),batch,opt(g,"qwen4exp.swiglu_clamp_exp",i),
+                                                      opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+                        return r;
                     }
                     auto outputs=gpu_experts->step(unsigned(i),batch,f.mixed,opt(g,"qwen4exp.swiglu_clamp_exp",i));
                     for(auto& output:outputs){MoeExpertResult e;e.output=std::move(output);r.experts.push_back(std::move(e));}
@@ -775,9 +806,17 @@ int main(int argc,char** argv) {
 #if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
         if(qsa_control)throw std::runtime_error("GPU QSA comparison requires CUDA GDN/expert build");
 #endif
+        const char* moe_control=std::getenv("STRATA_Q4_PAIRED_MOE_OUTPUT");
+        if(moe_control&&(!*moe_control||expert_mib<=0||greedy_tokens||policy!="Q8"||paired||serial||copy||trunk_serial||
+                         ephemeral||gdn_control||staging_control||head_control||hc_control||qsa_control||std::string(moe_control)==argv[2]||
+                         std::ifstream(moe_control,std::ios::binary).good()))
+            throw std::runtime_error("resident MoE comparison requires fresh fixed-token paired cache run");
+#if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
+        if(moe_control)throw std::runtime_error("resident MoE requires CUDA GDN/expert build");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
             std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
@@ -792,7 +831,7 @@ int main(int argc,char** argv) {
             (void)borrow;
 #endif
             std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
-            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head,cuda_hc,cuda_qsa);
+            Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head,cuda_hc,cuda_qsa,cuda_moe);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
             size_t evaluated=0;
@@ -868,8 +907,10 @@ int main(int argc,char** argv) {
         if(head_control)run(head_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,false);
         if(hc_control)run(hc_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,false);
         if(qsa_control)run(qsa_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,false);
+        if(moe_control)run(moe_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,false);
         run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,
-            head_control||hc_control||qsa_control,hc_control||qsa_control,qsa_control!=nullptr);
+            head_control||hc_control||qsa_control||moe_control,hc_control||qsa_control||moe_control,
+            qsa_control||moe_control,moe_control!=nullptr);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
@@ -877,4 +918,5 @@ int main(int argc,char** argv) {
 #endif
     } catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
+
 
