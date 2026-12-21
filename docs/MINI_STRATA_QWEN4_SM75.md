@@ -355,6 +355,15 @@ Next optimized paired CPU/CUDA diagnostic: allow CPU-only graph BORROW and trunk
 STRATA_Q4_CUDA_GDN_MODE=FULL bash tools/qwen4_profile_hybrid.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
 ```
 
+Desktop optimized hybrid pair `benchmarks/qwen4/optimized-hybrid.Uo13d7`: 128 real-text IDs, one resident load, BORROW/6 head/6 trunk workers, ephemeral graph pool, tracing disabled. Forced CPU 39.5959 s (3.23266 t/s), CUDA FULL 24.7207 s (5.17784 t/s), +60.17% throughput. CPU bit-exact vs original llama.cpp oracle. Hybrid quality metrics unchanged from original unoptimized FULL diagnostic: top1 117/128, top10 1140/1280, mean KL 0.0466602221, max KL 0.514622 at pos 49, min cosine 0.78661122. GDN 15.8285 -> 2.19875 s (7.20x); MoE 10.6335 s (43.01% of hybrid stage total). CUDA free memory 3477 -> 2751 MiB (726 MiB footprint, total reported 3728 MiB). This is a fixed-token diagnostic, not free-running generation, API or quality qualification. Preserve exact CPU path as control.
+
+Next expert-cache experiment: offline replay of existing Q4TRACE1 route records, using actual per-layer expert tensor payload bytes from the GGUF header. Cache entries group gate/up/down for each (layer, expert). Compare global LRU, equal-byte per-layer LRU and static frequency-trained storage (first 32 tokens only); evaluate on remaining 96 tokens, warm LRU on the same first 32. Report hit rates by access and payload byte, warm/final payload and missed payload MiB/token. Sweep 256, 512, 1024, 1536, 2048 MiB. No GPU allocation, weight reads or full trace materialization; no estimate of real GPU throughput or proof of cache effectiveness on unrelated prompts. Synthetic trace, truncation detection, LRU and static policy tests passed; real trace and GGUF validation pending.
+
+```sh
+python3 tools/qwen4_expert_cache_sim.py --self-test
+python3 tools/qwen4_expert_cache_sim.py "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace | tee benchmarks/qwen4/expert-cache-sim.log
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
