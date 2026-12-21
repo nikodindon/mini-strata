@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Fixed-token paired serial vs warp-parallel router; both resident CUDA MoE.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB]}")
+LLAMA=$(realpath "${2:?missing llama checkout}")
+REF=$(realpath "${3:?missing reference directory}")
+BUDGET=${4:-1024}
+[[ "$BUDGET" =~ ^[1-9][0-9]{0,3}$ ]] && (( BUDGET <= 2048 )) || { echo "cache must be 1..2048 MiB" >&2; exit 2; }
+test -r "$MODEL"
+mapfile -t IDS < "$REF/tokens.ids"
+test "${#IDS[@]}" -eq 128
+test "$(stat -c %s "$REF/llama.f32")" -eq $((128*248320*4))
+LIB=$(find "$LLAMA/build" -name libggml-base.so -print -quit)
+test -n "$LIB"
+LIBDIR=$(dirname "$LIB")
+mkdir -p benchmarks/qwen4
+RUN=$(mktemp -d benchmarks/qwen4/cuda-router-profile.XXXXXX)
+echo "RESULT_DIR=$RUN"
+cp "$REF/tokens.ids" "$RUN/tokens.ids"
+{
+  echo "model=$MODEL"
+  echo "reference=$REF"
+  echo "mini_strata=$(git rev-parse HEAD)"
+  echo "llama=$(git -C "$LLAMA" rev-parse HEAD)"
+  echo "gpu_gdn_layers=30 gpu_gdn_mode=FULL expert_budget_mib=$BUDGET"
+  echo "head_threads=8 trunk_threads=8 weight_access=BORROW graph_pool=EPHEMERAL trace=0"
+  free -h
+  nvidia-smi
+} | tee "$RUN/config.log"
+g++ -std=c++17 -O3 -march=native -Wall -Wextra -pthread \
+  -DSTRATA_Q4_LLAMA_DOT -DSTRATA_Q4_LLAMA_HC_GRAPH \
+  -DSTRATA_Q4_LLAMA_STATE_GRAPH -DSTRATA_Q4_LLAMA_MOE_GRAPH \
+  -DSTRATA_Q4_LLAMA_QSA_GRAPH -DSTRATA_Q4_CUDA_GDN_CHAIN -DSTRATA_Q4_CUDA_EXPERT_CACHE \
+  -Iinclude -I"$LLAMA/ggml/include" \
+  -c tools/qwen4_forward_probe.cpp -o "$RUN/forward.o"
+# One CUDA translation unit so shared probe kernel host stubs are emitted once.
+printf '#include "qwen4_cuda_expert_bridge.cu"\n#include "qwen4_cuda_gdn_bridge.cu"\n' > "$RUN/bridges.cu"
+nvcc -std=c++17 -O3 -arch=sm_75 -Iinclude -Itools \
+  -c "$RUN/bridges.cu" -o "$RUN/bridges.o"
+nvcc -arch=sm_75 -Xcompiler -pthread "$RUN/forward.o" "$RUN/bridges.o" \
+  -L"$LIBDIR" -lggml-cpu -lggml-base -o "$RUN/forward"
+unset STRATA_Q4_PAIRED_CPU_OUTPUT STRATA_Q4_PAIRED_GDN_OUTPUT STRATA_Q4_PAIRED_STAGING_OUTPUT STRATA_Q4_SERIAL_HEAD_OUTPUT STRATA_Q4_COPY_WEIGHTS_OUTPUT STRATA_Q4_SERIAL_TRUNK_OUTPUT STRATA_Q4_EPHEMERAL_GRAPH_OUTPUT STRATA_Q4_GREEDY_TOKENS STRATA_Q4_PAIRED_HEAD_OUTPUT STRATA_Q4_PAIRED_HC_OUTPUT STRATA_Q4_PAIRED_QSA_OUTPUT STRATA_Q4_PAIRED_MOE_OUTPUT STRATA_Q4_PAIRED_ROUTER_OUTPUT
+export LD_LIBRARY_PATH="$LIBDIR:${LD_LIBRARY_PATH:-}"
+export STRATA_Q4_TRACE=0 STRATA_Q4_PROFILE=1 STRATA_Q4_HC_PRECISION=Q8
+export STRATA_Q4_HEAD_THREADS=8 STRATA_Q4_TRUNK_THREADS=8 STRATA_Q4_WEIGHT_ACCESS=BORROW STRATA_Q4_GRAPH_POOL=0
+export STRATA_Q4_CUDA_GDN_LAYERS=30 STRATA_Q4_CUDA_GDN_MODE=FULL
+export STRATA_Q4_EXPERT_CACHE_MIB="$BUDGET"
+export STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/serial-router.f32"
+"$RUN/forward" "$MODEL" "$RUN/parallel-router.f32" "${IDS[@]}" 2>&1 | tee "$RUN/forward.log"
+python3 tools/qwen4_compare_logits.py "$RUN/parallel-router.f32" "$RUN/serial-router.f32" --tokens 128 > "$RUN/router-parity.log"
+python3 tools/qwen4_compare_logits.py "$RUN/parallel-router.f32" "$REF/llama.f32" --tokens 128 > "$RUN/llama-parity.log"
+{
+  grep -E '^FORWARD_RUN_BEGIN|^HEAD_DEVICE=|^TRUNK_HC_DEVICE=|^QSA_DEVICE=|^MOE_DEVICE=|^CUDA_ROUTER_MODE=|^CUDA_ROUTER_SELF_TEST|^CUDA_MOE_RESIDENT|^CUDA_MOE_TOTAL|^CUDA_QSA_RESIDENT|^CUDA_HC_ARENA|^CUDA_HC_RESIDENT|^CUDA_HEAD_RESIDENT|^CUDA_MEMORY|^CUDA_EXPERT_TOTAL|^PROFILE' "$RUN/forward.log"
+  python3 - "$RUN" <<'PY'
+import re,sys,math
+from pathlib import Path
+run=Path(sys.argv[1])
+log=(run/'forward.log').read_text()
+assert re.findall(r'^HEAD_DEVICE=(\w+)$',log,re.M)==['CUDA','CUDA']
+assert re.findall(r'^TRUNK_HC_DEVICE=(\w+)$',log,re.M)==['CUDA','CUDA']
+assert re.findall(r'^QSA_DEVICE=(\w+)$',log,re.M)==['CUDA_SHORT_DENSE','CUDA_SHORT_DENSE']
+assert re.findall(r'^MOE_DEVICE=(\w+)$',log,re.M)==['CUDA_RESIDENT','CUDA_RESIDENT']
+assert re.findall(r'^CUDA_ROUTER_MODE=(\w+)$',log,re.M)==['SERIAL','WARP_PARALLEL']
+assert re.findall(r'^CUDA_ROUTER_SELF_TEST bit_exact=(\d+/\d+)$',log,re.M)==['6/6']
+assert re.findall(r'^CUDA_MOE_TOTAL calls=(\d+)',log,re.M)==['5120','5120']
+assert re.findall(r'^CUDA_GDN_LAYERS=(\d+)/30',log,re.M)==['30','30']
+for name in ('router','llama'):
+    rows=re.findall(r'^STEP (\d+) .*?top1=(True|False) top10=(\d+)/10 max_abs=(\S+) rmse=(\S+) cosine=(\S+) KL\(ref\|\|native\)=(\S+)$',(run/f'{name}-parity.log').read_text(),re.M)
+    assert [int(r[0]) for r in rows]==list(range(128))
+    assert all(math.isfinite(float(x)) for r in rows for x in r[3:])
+    print(f"ROUTER_COMPARE reference={name} top1={sum(r[1]=='True' for r in rows)}/128 top10={sum(int(r[2]) for r in rows)}/1280 max_abs={max(float(r[3]) for r in rows):.9g} mean_rmse={sum(float(r[4]) for r in rows)/128:.9g} mean_kl={sum(float(r[6]) for r in rows)/128:.9g}")
+import filecmp
+exact=filecmp.cmp(run/'serial-router.f32',run/'parallel-router.f32',shallow=False)
+print(f"ROUTER_FULL_LOGITS_BIT_EXACT={'PASS' if exact else 'FAIL'}")
+print("ROUTER_DIAGNOSTIC_COMPLETE (fixed inputs, no free-generation qualification)")
+if not exact: sys.exit(1)
+PY
+  echo "RESULT_DIR=$RUN"
+} | tee "$RUN/summary.log"
+
+
+
