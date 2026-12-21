@@ -323,6 +323,14 @@ bash tools/qwen4_profile_head.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/q
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
 
+Desktop paired head run `benchmarks/qwen4/head-profile.ZwQpXr`: 32 real prefix tokens, 1 vs 6 head threads; both head modes bit-exact against each other and llama.cpp (7,946,240 logits). Serial stage total 36.3898 s (0.879367 t/s), parallel 34.1964 s (0.93577 t/s); head 1.59759 -> 0.531418 s (3.006x). Parallel CPU profile: MoE 16.7469 s (48.97%), GDN 5.46833 s (15.99%), HC FFN 4.98813 s (14.59%), HC attention 4.69551 s (13.73%), QSA 1.2395 s (3.62%), logits 0.531418 s (1.55%). Fixed ordering, stage times only, trace disabled; total gain includes run-order effects. CPU head remains opt-in.
+
+Next optimization: `STRATA_Q4_WEIGHT_ACCESS=BORROW` uses aligned immutable resident pointers in CPU HC/MoE graph weight tensor metadata instead of copying bytes per graph. Activation allocation remains unchanged, unaligned weights fall back to COPY. No changes to quantization, routing, operation order or CUDA mode; COPY default unchanged. Paired wrapper uses the same six head threads and Q8 HC for both, fresh states, one load. Validates borrowed byte coverage and all logits against original CPU reference. Synthetic mock GGML copy/borrow/alignment fallback tested and shell syntax checked; actual GGML integration and speedup pending.
+
+```sh
+bash tools/qwen4_profile_weights.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 6 32
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
