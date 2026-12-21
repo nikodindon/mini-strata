@@ -2,8 +2,8 @@
 # Real-model CPU reference gate. Run the two resident processes sequentially.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-MODEL=${1:?usage: bash tools/qwen4_qualify_cpu.sh MODEL LLAMA_CHECKOUT}
-LLAMA=${2:?usage: bash tools/qwen4_qualify_cpu.sh MODEL LLAMA_CHECKOUT}
+MODEL=${1:?usage: bash tools/qwen4_qualify_cpu.sh MODEL LLAMA_CHECKOUT [--text128]}
+LLAMA=${2:?usage: bash tools/qwen4_qualify_cpu.sh MODEL LLAMA_CHECKOUT [--text128]}
 MODEL=$(realpath "$MODEL")
 LLAMA=$(realpath "$LLAMA")
 test -r "$MODEL"
@@ -14,8 +14,17 @@ test -n "$LLIB"
 LIBDIR=$(dirname "$LIB")
 LLIBDIR=$(dirname "$LLIB")
 
+MODE=${3:-}
+if (( $# > 3 )) || [[ -n "$MODE" && "$MODE" != "--text128" ]]; then
+  echo "usage: bash tools/qwen4_qualify_cpu.sh MODEL LLAMA_CHECKOUT [--text128]" >&2
+  exit 2
+fi
 mkdir -p benchmarks/qwen4
-RUN=$(mktemp -d benchmarks/qwen4/qualify32.XXXXXX)
+if [[ "$MODE" == "--text128" ]]; then
+  RUN=$(mktemp -d benchmarks/qwen4/text128.XXXXXX)
+else
+  RUN=$(mktemp -d benchmarks/qwen4/qualify32.XXXXXX)
+fi
 echo "RUN=$RUN"
 # Fixed IDs: known three-token prefix, repeated tokens, high IDs, PLE EOS,
 # and enough positions to cross multiple 4-token boundaries.
@@ -25,6 +34,38 @@ IDS=(
   0 1 2 3 4 5 6 7
   12345 54321 100000 200000 42 17 1024 42
 )
+if [[ "$MODE" == "--text128" ]]; then
+  python3 - "$MODEL" "$RUN" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "tools")
+from strata_tokenizer import Tokenizer
+
+model, run = sys.argv[1], Path(sys.argv[2])
+prompt = """Create a small Python module for a local weather station. It reads a CSV file with timestamps, temperatures, and humidity measurements. Reject missing or malformed rows, calculate the average temperature per day, and return a dictionary sorted by date.
+
+Voici les contraintes : aucune dépendance externe, des messages d'erreur clairs, un test unitaire pour les données invalides et un exemple d'utilisation. La fonction ne doit jamais modifier le fichier original.
+
+Example:
+def summarize(rows):
+    results = {}
+    for row in rows:
+        day = row['timestamp'][:10]
+        results.setdefault(day, []).append(float(row['temperature']))
+    return results
+
+Explain how you would test empty input, negative temperatures, duplicate timestamps, and a file with Unicode characters. 日本語のコメントも扱えるようにしてください。
+"""
+tok = Tokenizer.from_gguf(model)
+ids = tok.encode(prompt, parse_special=False)
+if len(ids) < 128:
+    raise SystemExit(f"Text fixture too short: {len(ids)} tokens")
+(run / "prompt.txt").write_text(prompt, encoding="utf-8")
+(run / "tokens.ids").write_text("".join(f"{i}\n" for i in ids[:128]))
+print(f"TEXT PREFIX: 128 of {len(ids)} tokens")
+PY
+  mapfile -t IDS < "$RUN/tokens.ids"
+fi
 N=${#IDS[@]}
 printf '%s\n' "${IDS[@]}" > "$RUN/tokens.ids"
 {
@@ -97,8 +138,8 @@ if (( status != 0 )); then
 fi
 echo "RESULT_DIR=$RUN"
 if (( status == 0 )); then
-  echo "QWEN4 CPU 32-TOKEN REFERENCE GATE: PASS"
+  echo "QWEN4 CPU ${N}-TOKEN REFERENCE GATE: PASS"
 else
-  echo "QWEN4 CPU 32-TOKEN REFERENCE GATE: FAIL"
+  echo "QWEN4 CPU ${N}-TOKEN REFERENCE GATE: FAIL"
 fi
 exit "$status"
