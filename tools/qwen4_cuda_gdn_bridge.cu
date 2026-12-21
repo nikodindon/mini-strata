@@ -166,6 +166,93 @@ std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
     p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
     return read(p->dy.p,Impl::V);
 }
+namespace hc_cuda_detail {
+constexpr int HC_N=2048,HC_C=8192,HC_R=256,HC_D=260,HC_COUNT=80;
+__global__ void norm(const float* x,const float* gamma,float eps,float* y){
+    __shared__ double sums[256];
+    const int s=blockIdx.x,j=threadIdx.x;
+    double v=0;
+    for(int k=j;k<HC_N;k+=256){const float a=x[s*HC_N+k];v+=double(a)*a;}
+    sums[j]=v;__syncthreads();
+    for(int n=128;n;n>>=1){if(j<n)sums[j]+=sums[j+n];__syncthreads();}
+    const float inv=1.f/sqrtf(float(sums[0]/HC_N)+eps);
+    for(int k=j;k<HC_N;k+=256){const int i=s*HC_N+k;y[i]=__fmul_rn(__fmul_rn(x[i],inv),gamma[i]);}
+}
+__global__ void prepare(const float* projected,float* low,float* result){
+    const int j=threadIdx.x;
+    const float a=projected[j]*0.25f;
+    low[j]=a*sigmoid_device(a);
+    if(j<4)result[HC_N+j]=projected[HC_R+j]*0.25f;
+}
+__global__ void reduce(const float* normed,const float* gate,float* result){
+    const int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=HC_N)return;
+    float sum=__fmul_rn(normed[j],sigmoid_device(gate[j]));
+    for(int s=1;s<4;++s){
+        const int i=s*HC_N+j;
+        sum=__fadd_rn(sum,__fmul_rn(normed[i],sigmoid_device(gate[i])));
+    }
+    result[j]=sum*0.25f;
+}
+struct Mixer {
+    Matrix down,up;
+    Device<float> gamma{HC_C};
+    explicit Mixer(const CudaHcWeights& w):down(w.down,HC_C,HC_D),up(w.up,HC_R,HC_C){
+        upload(gamma,w.gamma);
+    }
+};
+}
+struct CudaHcBank::Impl {
+    using M=hc_cuda_detail::Mixer;
+    std::vector<std::unique_ptr<M>> mixers;
+    float eps;
+    Device<float> dx,normed,projected,low,gate,result;
+    Device<uint8_t> scratch;
+    static size_t checked(const std::vector<CudaHcWeights>& weights,float eps){
+        using namespace hc_cuda_detail;
+        if(weights.size()!=HC_COUNT||!std::isfinite(eps)||eps<=0)
+            throw std::runtime_error("invalid GPU HC bank");
+        size_t bytes=0;
+        for(const auto& w:weights){
+            if(w.down.type!=8||w.down.in!=HC_C||w.down.out!=HC_D||w.down.bytes!=size_t(HC_C/32)*34*HC_D||
+               w.up.type!=8||w.up.in!=HC_R||w.up.out!=HC_C||w.up.bytes!=size_t(HC_R/32)*34*HC_C||
+               !w.down.data||!w.up.data||w.gamma.size()!=HC_C)
+                throw std::runtime_error("invalid GPU HC matrix geometry");
+            bytes+=w.down.bytes+w.up.bytes+HC_C*sizeof(float);
+        }
+        size_t free=0,total=0;
+        check(cudaMemGetInfo(&free,&total));
+        constexpr size_t workspace=(3*HC_C+HC_D+HC_R+HC_N+4)*sizeof(float)+HC_C/32*34;
+        if(free<bytes+workspace+(size_t(256)<<20))
+            throw std::runtime_error("GPU HC bank leaves less than 256 MiB CUDA reserve");
+        std::cout<<"CUDA_HC_RESIDENT mixers="<<weights.size()<<" bytes="<<bytes<<" scratch_bytes="<<workspace<<std::endl;
+        return HC_C;
+    }
+    explicit Impl(const std::vector<CudaHcWeights>& w,float e)
+        :eps(e),dx(checked(w,e)),normed(hc_cuda_detail::HC_C),projected(hc_cuda_detail::HC_D),
+        low(hc_cuda_detail::HC_R),gate(hc_cuda_detail::HC_C),result(hc_cuda_detail::HC_N+4),
+        scratch(hc_cuda_detail::HC_C/32*34){
+        for(const auto& m:w)mixers.push_back(std::make_unique<M>(m));
+        cuda_gdn_report_memory();
+    }
+};
+CudaHcBank::CudaHcBank(const std::vector<CudaHcWeights>& w,float eps):p(std::make_unique<Impl>(w,eps)){}
+CudaHcBank::~CudaHcBank()=default;
+std::vector<float> CudaHcBank::step(size_t mixer,const std::vector<float>& residual){
+    using namespace hc_cuda_detail;
+    if(mixer>=p->mixers.size()||residual.size()!=HC_C)throw std::runtime_error("invalid GPU HC input");
+    auto& d=*p;const auto& m=*d.mixers[mixer];
+    upload(d.dx,residual);
+    norm<<<4,256>>>(d.dx.p,m.gamma.p,d.eps,d.normed.p);
+    check(cudaGetLastError());
+    m.down.run(d.normed.p,d.scratch.p,d.projected.p);
+    prepare<<<1,HC_R>>>(d.projected.p,d.low.p,d.result.p);
+    check(cudaGetLastError());
+    m.up.run(d.low.p,d.scratch.p,d.gate.p);
+    reduce<<<HC_N/256,256>>>(d.normed.p,d.gate.p,d.result.p);
+    check(cudaGetLastError());
+    return read(d.result.p,HC_N+4);
+}
 void cuda_gdn_report_memory(){
     size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
     std::cout<<"CUDA_MEMORY free_mib="<<(free>>20)<<" total_mib="<<(total>>20)<<std::endl;
