@@ -201,7 +201,7 @@ struct Forward {
     std::array<std::unique_ptr<ForwardGdnState>,L> gdn;
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
     std::array<std::unique_ptr<CudaGdnLayer>,L> gpu_gdn;
-    bool gpu_state_only=false;
+    bool gpu_state_only=false,gpu_projections_only=false;
 #endif
     std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
@@ -213,8 +213,9 @@ struct Forward {
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         size_t limit=30, used=0;
         const std::string mode=std::getenv("STRATA_Q4_CUDA_GDN_MODE")?std::getenv("STRATA_Q4_CUDA_GDN_MODE"):"FULL";
-        if(mode!="FULL"&&mode!="STATE_ONLY")throw std::runtime_error("invalid GPU GDN mode");
+        if(mode!="FULL"&&mode!="STATE_ONLY"&&mode!="PROJECTIONS_ONLY")throw std::runtime_error("invalid GPU GDN mode");
         gpu_state_only=mode=="STATE_ONLY";
+        gpu_projections_only=mode=="PROJECTIONS_ONLY";
         std::cout<<"CUDA_GDN_MODE="<<mode<<std::endl;
         if(const char* v=std::getenv("STRATA_Q4_CUDA_GDN_LAYERS")){
             size_t end=0;limit=std::stoul(v,&end);
@@ -240,7 +241,8 @@ struct Forward {
                     gpu_gdn[i]=std::make_unique<CudaGdnLayer>(a,
                         view("attn_qkv_gate.weight",N,G::C+G::V),
                         view("ssm_beta_alpha.weight",N,2*G::HV),
-                        view("ssm_out.weight",G::V,N));
+                        view("ssm_out.weight",G::V,N),false,gpu_projections_only);
+                if(gpu_projections_only)gdn[i]=std::make_unique<ForwardGdnState>();
                 ++used;
             }else gdn[i]=std::make_unique<ForwardGdnState>();
         }
@@ -292,7 +294,7 @@ struct Forward {
                 dump.put(pos,"final_output"+suffix,gated);
                 out=proj("ssm_out.weight",G::V,N,gated);
                 dump.put(pos,"linear_attn_out"+suffix,out);
-            } else if(gpu_gdn[i]){
+            } else if(gpu_gdn[i]&&!gpu_projections_only){
                 auto r=gpu_gdn[i]->step(att.mixed,dump.enabled());
                 dump.put(pos,"linear_attn_qkvz"+suffix,r.qkvz);
                 dump.put(pos,"beta_alpha"+suffix,r.ba);
@@ -306,13 +308,26 @@ struct Forward {
                 using G=GdnWeights;G a;a.eps=eps;
                 a.conv=small("ssm_conv1d.weight",{G::K,G::C});a.dt=small("ssm_dt.bias",{G::HV});
                 a.a=small("ssm_a",{G::HV});a.norm=small("ssm_norm.weight",{G::D});
-                auto qkvz=proj("attn_qkv_gate.weight",N,G::C+G::V,att.mixed);
-                auto ba=proj("ssm_beta_alpha.weight",N,2*G::HV,att.mixed);
+                Vec qkvz,ba;
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+                if(gpu_gdn[i]&&gpu_projections_only){
+                    auto r=gpu_gdn[i]->project_input(att.mixed);
+                    qkvz=std::move(r.qkvz);ba=std::move(r.ba);
+                }else
+#endif
+                {
+                    qkvz=proj("attn_qkv_gate.weight",N,G::C+G::V,att.mixed);
+                    ba=proj("ssm_beta_alpha.weight",N,2*G::HV,att.mixed);
+                }
                 dump.put(pos,"linear_attn_qkvz"+suffix,qkvz);
                 dump.put(pos,"beta_alpha"+suffix,ba);
                 auto r=gdn[i]->step(a,qkvz,ba);
                 dump.put(pos,"conv_output_raw"+suffix,r.conv);
                 dump.put(pos,"final_output"+suffix,r.gated);
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+                if(gpu_gdn[i]&&gpu_projections_only)out=gpu_gdn[i]->project_output(r.gated);
+                else
+#endif
                 out=proj("ssm_out.weight",G::V,N,r.gated);
                 dump.put(pos,"linear_attn_out"+suffix,out);
             } else {
