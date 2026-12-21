@@ -231,7 +231,16 @@ These are repeated resident-matrix kernel timings, not end-to-end inference meas
 
 The optional `--gpu-pack` mode at `a64227f` adds native Q8_0 and Q8_K activation packing. It requires exact scale bytes, integer codes and (Q8_K) sixteen block sums against the actual reference CPU packer, with separate diagnostics on mismatches and separate GPU kernel timings. The same projection and trace comparisons remain mandatory. F32 input bypasses packing. GGML is still linked as the oracle, not as the GPU compute path. First desktop run: Q8_K 896/896 encoded blocks bit-exact (229,376 codes and 14,336 block sums), all five associated projection matrices passed. Q8_0 codes were also exact (65,536/65,536), but only 5/2,048 FP16 scale blocks matched; 2,043 scales differed. First scale bytes GPU [0,26] vs CPU [58,26]. The Q8_0 output projection then failed (NRMSE 0.0942233, max absolute error 0.424345, 32,730/32,768 outside tolerance). CPU packing mode remains qualified; native GPU packing as a whole is not qualified. The failure is localized to Q8_0 scale representation, not the previously validated DP4A dot or integer codes.
 
-Commit `874309c` replaces Q8_0 scale conversion and storage with explicit IEEE binary16 nearest-even encoding and a two-byte-aligned store. Adds a GPU conversion self-test covering normal numbers, ties, subnormals and overflow. No tolerance changed; CUDA recurrent, Q8_K, and dot code are unchanged. This fix is pending desktop retest; the precise cause of the earlier scale corruption is not yet demonstrated.
+Commit `874309c` replaces Q8_0 scale conversion and storage with explicit IEEE binary16 nearest-even encoding and a two-byte-aligned store. Adds a GPU conversion self-test covering normal numbers, ties, subnormals and overflow. No tolerance changed; CUDA recurrent, Q8_K, and dot code are unchanged. Desktop retest passed: binary16 self-test 10/10; Q8_0 2,048/2,048 blocks exact; Q8_K 896/896 blocks exact. All 294,912 INT8 codes, 2,944 encoded scale blocks and 14,336 Q8_K block sums matched. All 27 projection comparisons (2,073,600 scalar comparisons) passed, zero outside tolerance. GPU Q8_0 projection NRMSE returned to 1.74131e-07, identical to CPU-packed GPU result. Packing kernel times ranged 2.7992–3.343 µs across the six matrices. The precise compiler/intrinsic/store cause of the original corruption remains unproven; the explicit conversion/store path resolves the observed failure.
+
+### Integrated native CUDA GDN chain
+
+The standalone probe at `7f99bde` assembles the qualified kernels in `include/strata/qwen4/cuda_probe_kernels.cuh` (extracted from the prior probes). It loads three projection matrices and state weights per sampled layer, uses reference HC mixed input for all 128 positions, and runs activation packing, QKVZ and beta/alpha projections, convolution, normalization, recurrence, output gating, output packing and output projection without any host transfer between these operations. It compares QKVZ, beta/alpha, gated output and projected output with the llama trace, and final recurrent matrix/history with the scalar teacher-forced state. Exact full-sequence reset/replay of projected outputs and final states is required. Output activation pack differences versus quantized reference gated activations are reported diagnostically, not separately gated; propagated output error must meet the existing projection tolerance. No GGML library is needed. This is not a full transformer layer: HC, PLE and MoE are outside the tested chain. Pending desktop validation.
+
+```sh
+nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude tools/qwen4_cuda_gdn_chain_probe.cu -o /tmp/q4-cuda-gdn-chain
+/tmp/q4-cuda-gdn-chain "$MODEL" benchmarks/qwen4/text128.I2miJt/llama.f32.trace
+```
 
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
@@ -261,7 +270,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [x] Native CPU GDN recurrent core and synthetic tests.
 - [ ] Real GDN recurrent-core parity across chunk boundaries.
 - [x] Native CUDA GDN input/output projection dots (Q4_K, Q5_K, Q6_K, Q8_0 and F32), nine sampled matrices with CPU activation packing.
-- [ ] Native CUDA Q8 activation packing, exact encoded blocks and projection parity.
+- [x] Native CUDA Q8 activation packing, exact encoded blocks and projection parity on six sampled quantized matrices.
+- [ ] Integrated CUDA GDN chain (HC mixed input to projected attention output), 128-token teacher-forced gate.
 - [ ] Integrate resident weight ownership with forward engine.
 - [x] Three-token CPU diagnostic: full logits bit-exact against llama.cpp, all 120 residual comparisons numerically exact.
 - [x] Strict 32-token CPU reference gate: bit-exact logits and 1,280/1,280 residual tensors after PLE rounding correction.
