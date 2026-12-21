@@ -262,6 +262,12 @@ bash tools/qwen4_probe_hybrid_gdn.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmar
 
 Creates a fresh `benchmarks/qwen4/hybrid-gdn.XXXXXX` directory, reports its path and saves config, forward, parity and summary logs. Optional final argument 0..30 allows diagnosing propagation from only the first N recurrent layers (0 is CPU-only control). The script reuses the saved reference and does not reload llama.cpp. No CUDA execution verified yet. Keep short-context F32 CPU reference configuration unchanged while evaluating this step.
 
+Desktop hybrid run `hybrid-gdn.1xdkJ8` at `1b252fb1`: all 30 recurrent layers allocated on SM75 and 128/128 tokens executed. Load 25,025,610,240 bytes on host; CUDA free memory 3478 -> 2752 MiB (726 MiB incremental), CUDA total 3728 MiB. Fixed-input logit agreement 117/128 top1; 1140/1280 top10 overlap; mean KL(ref||native) 0.04666022, maximum 0.514622 at position 49, min cosine 0.78661122. Sum of 128 forward durations 139.03291 s (0.92065 token/s), diagnostic only, excludes initial weight load and offline analysis. Not a qualification PASS; quality drift requires investigation. Initial summary parser expected one pipe instead of two in the KL field; fixed in standalone `tools/qwen4_summarize_hybrid_gdn.py` and invoked by the wrapper. The saved real log passed the fixed parser locally; residual and route summary exercised with synthetic records; real trace analysis pending on desktop. To recover without rerunning inference:
+
+```sh
+python3 tools/qwen4_summarize_hybrid_gdn.py benchmarks/qwen4/hybrid-gdn.1xdkJ8 benchmarks/qwen4/text128.I2miJt
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
