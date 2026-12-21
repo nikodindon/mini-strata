@@ -410,6 +410,14 @@ Next GPU output head experiment: original Q8_0 output.weight, 2048 x 248320, 540
 bash tools/qwen4_profile_cuda_head.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1536
 ```
 
+Desktop GPU output head (run cuda-head-profile.Gc7rsr, code a9e46f44): 128 identical input IDs, 8 workers in both, 1536 MiB expert cache, CPU head 21.9658 s / 5.82725 t/s, CUDA head 20.7974 s / 6.15462 t/s (+5.62%); head 17.0282 -> 8.218 ms/token (2.07x), 540344320 Q8_0 bytes resident, free CUDA 700 MiB after allocation. Matching expert cache counters, top1 128/128, top10 1280/1280, max abs 6.19888e-6, mean RMSE 3.85985969e-7, mean KL 3.96371379e-13 vs matched cached CPU head. Fixed-token comparison, not free generation. 8 workers do not establish benefit over 6; earlier run was separate. Preserve CPU exact oracle.
+
+Next resident GPU trunk HC: 80 mixers, original Q8_0 down/inject (8192 x 260) and up (256 x 8192), F32 norm gamma, 345.15625 MiB total plus shared workspace ~115 KiB, allocate after GPU head and cache with >=256 MiB reserve. GPU RMS normalization, Q8 pack/dot, SiLU, gate and four-stream reduction, return only mixed 2048 floats + four injection logits; output BF16 HC mixer and residual combine remain CPU. One activation workspace, no per-mixer scratch allocations. Compare both modes with GPU head and GDN, same expert budget, 8 workers, fixed 128-token sequence and fresh recurrent/cache state; include original llama CPU oracle. Routing may change due to HC quantization/numeric drift, so cache counters are measured rather than forced equal. Shell syntax passed; CUDA compilation, throughput and end-to-end accuracy pending. No claim of full GPU resident activation pipeline yet.
+
+```sh
+bash tools/qwen4_profile_cuda_hc.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1536
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
