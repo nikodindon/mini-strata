@@ -43,7 +43,7 @@ nvcc -arch=sm_75 "$RUN/forward.o" "$RUN/gdn.o" \
   -L"$LIBDIR" -lggml-cpu -lggml-base -o "$RUN/forward"
 export LD_LIBRARY_PATH="$LIBDIR:${LD_LIBRARY_PATH:-}"
 export STRATA_Q4_TRACE=1 STRATA_Q4_CUDA_GDN_LAYERS="$LAYERS"
-export STRATA_Q4_HC_PRECISION=BOTH_F32
+export STRATA_Q4_HC_PRECISION=BOTH_F32 STRATA_Q4_CUDA_GDN_MODE=FULL
 export STRATA_Q4_PAIRED_CPU_OUTPUT="$RUN/cpu/llama.f32"
 "$RUN/forward" "$MODEL" "$RUN/hybrid.f32" "${IDS[@]}" 2>&1 | tee "$RUN/forward.log"
 # Same-policy CPU is the reference for the hybrid numerical comparison.
