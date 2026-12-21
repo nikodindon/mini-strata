@@ -1,5 +1,6 @@
 // SM75 dense projection diagnostic: GGML CPU activation packing, native
 // CUDA DP4A dot products on original GGUF blocks. No weight expansion.
+// --gpu-pack additionally exercises native Q8 activation packing.
 // Reference activations isolate the matvec from earlier-layer errors.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/dense_projection.hpp"
@@ -34,6 +35,104 @@ __device__ float f16(const uint8_t* p){
     return __half2float(__ushort_as_half(static_cast<unsigned short>(unsigned(p[0])|(unsigned(p[1])<<8))));
 }
 __device__ int signed_byte(unsigned x){return x<128?int(x):int(x)-256;}
+
+__device__ void put16(uint8_t* p,unsigned v){p[0]=uint8_t(v);p[1]=uint8_t(v>>8);}
+__device__ void put32(uint8_t* p,unsigned v){for(int i=0;i<4;++i)p[i]=uint8_t(v>>(8*i));}
+
+// Q8_0: unsigned scale and signed code. Q8_K: scale sign follows
+// the signed extremum, with first-index tie breaking, and 16 block sums.
+// Exact CPU compatibility is measured, not assumed.
+template<int N>
+__global__ void pack_q8(const float* x,uint8_t* dst){
+    const int j=threadIdx.x;
+    const float v=x[blockIdx.x*N+j];
+    __shared__ float vals[N];
+    __shared__ int index[N],codes[N];
+    __shared__ float inv;
+    vals[j]=v;index[j]=j;
+    __syncthreads();
+    for(int off=N/2;off;off/=2){
+        if(j<off){
+            const float a=fabsf(vals[j]),b=fabsf(vals[j+off]);
+            if(b>a||(b==a&&index[j+off]<index[j])){
+                vals[j]=vals[j+off];index[j]=index[j+off];
+            }
+        }
+        __syncthreads();
+    }
+    uint8_t* p=dst+size_t(blockIdx.x)*(N==32?34:292);
+    if(j==0){
+        const float m=vals[0];
+        float d=0;
+        if constexpr(N==32){
+            d=__fdiv_rn(fabsf(m),127.f);
+            inv=m==0?0:__fdiv_rn(127.f,fabsf(m));
+            put16(p,__half_as_ushort(__float2half_rn(d)));
+        }else{
+            inv=m==0?0:__fdiv_rn(-127.f,m);
+            d=m==0?0:__fdiv_rn(1.f,inv);
+            put32(p,__float_as_uint(d));
+        }
+    }
+    __syncthreads();
+    const int r=__float2int_rn(__fmul_rn(v,inv));
+    const int q=r<-128?-128:r>127?127:r;
+    codes[j]=q;
+    p[(N==32?2:4)+j]=uint8_t(q);
+    if constexpr(N==256){
+        __syncthreads();
+        if(j<16){
+            int sum=0;for(int k=0;k<16;++k)sum+=codes[j*16+k];
+            put16(p+260+j*2,unsigned(sum));
+        }
+    }
+}
+static void launch_pack(ggml_type at,const float* x,int in,uint8_t* p){
+    if(at==GGML_TYPE_Q8_0)pack_q8<32><<<in/32,32>>>(x,p);
+    else if(at==GGML_TYPE_Q8_K)pack_q8<256><<<in/256,256>>>(x,p);
+    else throw std::runtime_error("unsupported GPU pack type");
+    check(cudaGetLastError());
+}
+struct PackMetric{
+    size_t blocks=0,scales=0,codes=0,sums=0,exact=0;
+    int max_code_delta=0;
+    bool first=true;
+    void add(ggml_type at,const uint8_t* a,const uint8_t* b,int width){
+        const int n=at==GGML_TYPE_Q8_0?32:256,head=n==32?2:4,stride=n==32?34:292;
+        for(int i=0;i<width/n;++i,a+=stride,b+=stride){
+            ++blocks;
+            const bool sc=std::memcmp(a,b,head)!=0;scales+=sc;
+            bool cd=false,sd=false;
+            for(int j=0;j<n;++j){
+                int aa=int(a[head+j]),bb=int(b[head+j]);
+                if(aa>=128)aa-=256;if(bb>=128)bb-=256;
+                int diff=std::abs(aa-bb);
+                codes+=diff!=0;cd|=diff!=0;max_code_delta=std::max(max_code_delta,diff);
+            }
+            if(n==256)for(int j=0;j<16;++j){
+                bool diff=std::memcmp(a+260+2*j,b+260+2*j,2)!=0;
+                sums+=diff;sd|=diff;
+            }
+            exact+=!(sc||cd||sd);
+            if(first&&(sc||cd||sd)){
+                first=false;
+                std::cout<<"  FIRST_PACK_DIFFERENCE block="<<i<<" scale_gpu_bytes=";
+                for(int j=0;j<head;++j)std::cout<<unsigned(a[j])<<",";
+                std::cout<<" cpu_bytes=";
+                for(int j=0;j<head;++j)std::cout<<unsigned(b[j])<<",";
+                std::cout<<" codes_changed="<<cd<<" sums_changed="<<sd<<'\n';
+            }
+        }
+    }
+    bool report()const{
+        bool ok=blocks&&exact==blocks;
+        std::cout<<"  PACK BIT EXACT blocks="<<exact<<"/"<<blocks
+                 <<" scale_blocks_changed="<<scales<<" codes_changed="<<codes
+                 <<" sums_changed="<<sums<<" max_code_delta="<<max_code_delta
+                 <<" "<<(ok?"PASS":"FAIL")<<'\n';
+        return ok;
+    }
+};
 
 // One warp per output row. Each lane handles eight K-block elements
 // with constant sub-block scale, or a full Q8_0 block. DP4A uses signed
@@ -163,7 +262,7 @@ struct Metric {
     }
 };
 static bool test(const GgufFile& g,const Trace& t,unsigned layer,const char* name,
-                 int in,int out,const char* input_name,const char* output_name,size_t copies){
+                 int in,int out,const char* input_name,const char* output_name,size_t copies,bool gpu_pack){
     std::string suffix="-"+std::to_string(layer),key="blk."+std::to_string(layer)+"."+name;
     auto* p=g.find(key);
     if(!p||p->shape!=std::vector<uint64_t>{uint64_t(in),uint64_t(out)})throw std::runtime_error("unexpected matrix "+key);
@@ -181,10 +280,13 @@ static bool test(const GgufFile& g,const Trace& t,unsigned layer,const char* nam
     size_t expected_bytes=p->type==0?size_t(in)*4:p->type==8?size_t(in/32)*34:size_t(in/256)*292;
     if(at!=expected_at||abytes!=expected_bytes)throw std::runtime_error("unexpected activation format");
     auto* pack=ggml_get_type_traits_cpu(at);
-    Device<uint8_t> dw(bytes),da(abytes);Device<float> dy(out);
+    Device<uint8_t> dw(bytes),da(abytes);Device<float> dy(out),dx(in);
     check(cudaMemcpy(dw.p,w,bytes,cudaMemcpyHostToDevice));
     std::vector<uint64_t> scratch((abytes+7)/8);
     Vec actual(out);Metric gpu_cpu,cpu_trace,gpu_trace;
+    std::vector<uint8_t> gpu_bytes(abytes);PackMetric packing;
+    const bool native_pack=gpu_pack&&at!=GGML_TYPE_F32;
+    double pack_ms=0;
     cudaEvent_t begin{},end{};check(cudaEventCreate(&begin));check(cudaEventCreate(&end));
     double ms_sum=0;
     constexpr int repetitions=10;
@@ -194,9 +296,19 @@ static bool test(const GgufFile& g,const Trace& t,unsigned layer,const char* nam
         const void* packed=x.data();
         if(at!=GGML_TYPE_F32){
             if(!pack||!pack->from_float)throw std::runtime_error("missing activation packer");
+            std::fill(scratch.begin(),scratch.end(),0);
             pack->from_float(x.data(),scratch.data(),in);packed=scratch.data();
         }
-        check(cudaMemcpy(da.p,packed,abytes,cudaMemcpyHostToDevice));
+        if(native_pack){
+            check(cudaMemcpy(dx.p,x.data(),size_t(in)*4,cudaMemcpyHostToDevice));
+            launch_pack(at,dx.p,in,da.p);
+            check(cudaEventRecord(begin));
+            for(int i=0;i<repetitions;++i)launch_pack(at,dx.p,in,da.p);
+            check(cudaEventRecord(end));check(cudaEventSynchronize(end));
+            float pm=0;check(cudaEventElapsedTime(&pm,begin,end));pack_ms+=pm/repetitions;
+            check(cudaMemcpy(gpu_bytes.data(),da.p,abytes,cudaMemcpyDeviceToHost));
+            packing.add(at,gpu_bytes.data(),static_cast<const uint8_t*>(packed),in);
+        }else check(cudaMemcpy(da.p,packed,abytes,cudaMemcpyHostToDevice));
         launch(p->type,dw.p,da.p,in,out,row,dy.p);
         check(cudaEventRecord(begin));
         for(int i=0;i<repetitions;++i)launch(p->type,dw.p,da.p,in,out,row,dy.p);
@@ -213,25 +325,31 @@ static bool test(const GgufFile& g,const Trace& t,unsigned layer,const char* nam
     std::cout<<key<<" type="<<p->type<<" act_type="<<at<<" in="<<in<<" out="<<out
              <<" samples="<<positions.size()<<" weight_bytes="<<bytes
              <<" kernel_ms_avg="<<ms_sum/positions.size()<<'\n';
-    bool ok=gpu_cpu.report("GPU vs CPU dot");
+    bool ok=true;
+    if(native_pack){
+        std::cout<<"  pack_kernel_ms_avg="<<pack_ms/positions.size()<<'\n';
+        ok=packing.report();
+    }
+    ok=gpu_cpu.report("GPU vs CPU dot")&&ok;
     ok=cpu_trace.report("CPU dot vs llama trace")&&ok;
     ok=gpu_trace.report("GPU vs llama trace")&&ok;
     return ok;
 }
 int main(int argc,char** argv){
     try{
-        if(argc!=3)throw std::runtime_error("usage: q4-cuda-dense MODEL llama.f32.trace");
+        bool gpu_pack=argc==4&&std::string(argv[3])=="--gpu-pack";
+        if(argc!=3&&!gpu_pack)throw std::runtime_error("usage: q4-cuda-dense MODEL llama.f32.trace [--gpu-pack]");
         check(cudaSetDevice(0));cudaDeviceProp prop{};check(cudaGetDeviceProperties(&prop,0));
         if(prop.major<6||(prop.major==6&&prop.minor<1))throw std::runtime_error("DP4A requires sm_61 or newer");
-        std::cout<<"DEVICE "<<prop.name<<" sm_"<<prop.major<<prop.minor<<"\nMODE CUDA_DP4A_CPU_PACK_DIAGNOSTIC\n";
+        std::cout<<"DEVICE "<<prop.name<<" sm_"<<prop.major<<prop.minor<<"\nMODE "<<(gpu_pack?"CUDA_DP4A_GPU_PACK":"CUDA_DP4A_CPU_PACK_DIAGNOSTIC")<<'\n';
         GgufFile g(argv[1]);auto* arch=g.get("general.architecture");
         if(!arch||arch->s!="qwen4exp")throw std::runtime_error("wrong architecture");
         ggml_cpu_init();Trace trace(argv[2]);bool ok=true;
         for(unsigned l:{0u,1u,10u}){
-            ok=test(g,trace,l,"attn_qkv_gate.weight",2048,12288,"hc_mixed","linear_attn_qkvz",2)&&ok;
-            ok=test(g,trace,l,"ssm_beta_alpha.weight",2048,64,"hc_mixed","beta_alpha",2)&&ok;
-            ok=test(g,trace,l,"ssm_out.weight",4096,2048,"final_output","linear_attn_out",1)&&ok;
+            ok=test(g,trace,l,"attn_qkv_gate.weight",2048,12288,"hc_mixed","linear_attn_qkvz",2,gpu_pack)&&ok;
+            ok=test(g,trace,l,"ssm_beta_alpha.weight",2048,64,"hc_mixed","beta_alpha",2,gpu_pack)&&ok;
+            ok=test(g,trace,l,"ssm_out.weight",4096,2048,"final_output","linear_attn_out",1,gpu_pack)&&ok;
         }
-        std::cout<<"QWEN4 CUDA DENSE DP4A PROJECTIONS: "<<(ok?"PASS":"FAIL")<<'\n';return ok?0:1;
+        std::cout<<(gpu_pack?"QWEN4 CUDA NATIVE Q8 PACK + DP4A: ":"QWEN4 CUDA DENSE DP4A PROJECTIONS: ")<<(ok?"PASS":"FAIL")<<'\n';return ok?0:1;
     }catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
