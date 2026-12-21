@@ -551,7 +551,23 @@ The first pass verifies native combines against GGML. All four measured passes u
 
 The summary gives milliseconds per input position averaged over both B runs and each run separately. Pack covers the routed input. Upload covers all three weight copies on each miss. Hit and miss cover expert compute after placement. Shared includes its scalar gate. Merge combines the outputs. CUDA events run on stream 0 and are read after the existing blocking output copy. Intervals can include idle gaps while the CPU submits work. They are not pure kernel or DMA times.
 
-Host measurements overlap stream intervals. Upload API time can include host staging. Route and result reads include waiting for preceding work as well as copying. Collect measures event retrieval. Do not add these host measurements to the GPU totals. Compare A and B step times before interpreting small differences. No CPU expert offload or cache policy changes are enabled. Real GPU results pending.
+Host measurements overlap stream intervals. Upload API time can include host staging. Route and result reads include waiting for preceding work as well as copying. Collect measures event retrieval. Do not add these host measurements to the GPU totals. Compare A and B step times before interpreting small differences. No CPU expert offload or cache policy changes are enabled. See the first paired measurement below.
+
+#### SM75 MoE result — 2026-12-21
+
+User run `cuda-moe-profile.tpDwaF` on 8028f0e7c, GTX 1650 SUPER, IQ2_M, 1024 MiB cache, 128 fixed IDs. Controls reached 15.0617 and 14.9799 positions/s, pooled 15.0207 (66.575 ms/position). Instrumented passes reached 14.6801 and 14.5874, pooled 14.6336 (+2.65% elapsed time). MoE averaged 30.822 ms in controls and 32.657 ms with events. The harness reports matching ordered routes, 10,240 exact residual checks and byte-identical full logits across all five passes. Top-1 against llama.cpp remains 114/128.
+
+| Stream interval | ms/position with events | Average per routed expert in that group |
+|---|---:|---:|
+| Upload on miss | 12.039 | 101.0 µs |
+| Compute on hit | 8.446 | 42.1 µs |
+| Compute after upload | 5.360 | 45.0 µs |
+| Shared expert | 2.662 | — |
+| Pack and merge | 0.430 | — |
+
+25,709 hits and 15,251 misses give 119.15 misses/position and 122.700 MiB uploaded/position. Host upload calls took 16.869 ms/position, route reads 1.337 and result reads 5.989. These overlap stream intervals. The 146 µs combined miss interval is a comparison point for a CPU experiment, subject to event overhead and host gaps.
+
+Next compare CPU work on misses against GPU hits on the same recorded routes. Start with a shadow run that retains the GPU output, checks each CPU expert against it and measures worker dispatch, packing, transfer of result rows and wait time per layer. Separate promotion from execution so that skipping an upload does not silently change subsequent cache hits. Keep an all-GPU control. At 22 positions/s the step budget is 45.45 ms, a reduction of 21.12 ms. Even the measured upload plus miss compute intervals total only 17.40 ms. Also profile GDN (13.08 ms in controls) and batched expert kernels before projecting a sustained rate.
 
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
