@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B on SM75 — development track
 
-**Status: bring-up; three-token CPU reference diagnostic is bit-exact for logits. Native CUDA inference and serving are not qualified.** This branch starts from Ornith V6 RC (295cb41dc12659780cad93565e504d1988d3d893). The existing `experimental/hybrid-kv` branch is preserved. No Q36 guard is bypassed and no assumption is made that a Qwen4 name implies the existing `qwen4exp` (Flash-Next) layout.
+**Status: bring-up; 32-token fixed-ID and 128-token real-text CPU reference diagnostics are bit-exact for logits and residuals. Native CUDA inference and serving are not qualified.** This branch starts from Ornith V6 RC (295cb41dc12659780cad93565e504d1988d3d893). The existing `experimental/hybrid-kv` branch is preserved. No Q36 guard is bypassed and no assumption is made that a Qwen4 name implies the existing `qwen4exp` (Flash-Next) layout.
 
 ## Target
 - GTX 1650 SUPER, 4 GiB VRAM, SM75, Ryzen 1600 AF, 32 GiB system memory, Linux.
@@ -182,7 +182,13 @@ This is a short-context diagnostic baseline, not a native CUDA or scalar-path ce
 bash tools/qwen4_qualify_cpu.sh "$MODEL" /mnt/data/sda1/llama.cpp2
 ```
 
-The two processes load weights sequentially to avoid simultaneously holding two models in RAM. The gate checks finite full logits, exact byte equality, and all 1,280 residual records (8192 floats per layer-position). It saves the token list, revisions, logs and binary traces in a fresh benchmark directory. Expect two full model loads and substantial local trace files. The 32-token gate is pending execution on the reference desktop.
+The two processes load weights sequentially to avoid simultaneously holding two models in RAM. The gate checks finite full logits, exact byte equality, and all 1,280 residual records (8192 floats per layer-position). It saves the token list, revisions, logs and binary traces in a fresh benchmark directory. Expect two full model loads and substantial local trace files. The initial 32-token run failed at position 6, layer 1 (27/32 top-1, 266/1280 exact residuals). First divergence was PLE convolution, while gathered embedding, gate and gated value were exact. A teacher-forced replay of eight accumulation variants found FP32-rounded products accumulated in FP64, then cast to FP32 before GGML SiLU, exactly matched all 262,144 convolution outputs. The diagnostic PLE state path was corrected at `f3b598a`; no other state or attention operation changed. On the reference PC, reusing the original oracle trace and inputs, the fixed forward produced 7,946,240 bit-identical logits (32/32 positions, zero RMSE/KL), and 1,280/1,280 residual tensors bit-identical (10,485,760 floats).
+
+The 128-token real-text prefix gate at `f2f6c28a` passed on the same GTX 1650 SUPER desktop: 31,784,960 logits bit-identical, 128/128 top-1, 10/10 top-10 at every position, and 5,120/5,120 residual tensors bit-identical (41,943,040 floats). The fixture uses a multilingual programming-related text prefix, not a chat template. This qualifies the CPU diagnostic only for the tested sequences; it is not a CUDA, arbitrary-context, multi-token prefill, or generation certification.
+
+```sh
+bash tools/qwen4_qualify_cpu.sh "$MODEL" /mnt/data/sda1/llama.cpp2 --text128
+```
 
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
@@ -214,7 +220,8 @@ Observed on the 1650 SUPER during OpenCode qualification: simple pelican task co
 - [ ] Native GDN input/output projections (Q4_K, Q5_K, Q6_K, Q8_0 and F32).
 - [ ] Integrate resident weight ownership with forward engine.
 - [x] Three-token CPU diagnostic: full logits bit-exact against llama.cpp, all 120 residual comparisons numerically exact.
-- [ ] Strict 32-token CPU reference gate and subsequent real-text / longer-sequence qualification.
+- [x] Strict 32-token CPU reference gate: bit-exact logits and 1,280/1,280 residual tensors after PLE rounding correction.
+- [x] 128-token real-text prefix CPU reference gate: 31,784,960 logits and 5,120/5,120 residual tensors bit-exact.
 - [ ] SM75 expert/cache optimization.
 - [ ] Long-context and reusable state qualification.
 - [ ] OpenAI API and OpenCode integration.
