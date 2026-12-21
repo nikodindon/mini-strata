@@ -49,14 +49,9 @@ inline MoeExpertResult moe_expert_graph(const MoeExpert& e,const std::vector<flo
     auto* output=moe_graph_detail::project(c,e.down,hidden);
     compute(c,output);return {get(gate),get(up),get(hidden),get(output)};
 }
-template<class Lookup>
-MoeResult moe_forward_graph(const DenseProjection& router,const DenseProjection& shared_gate,
-                            const MoeExpert& shared,Lookup lookup,const std::vector<float>& x,
-                            size_t k,float scale,float eps,float clamp,float shared_clamp) {
+inline MoeResult moe_finish_graph(MoeResult r,const DenseProjection& shared_gate,
+                                  const std::vector<float>& x,size_t k){
     using namespace hc_graph_detail;
-    MoeResult r;r.route=moe_route_graph(router,x,k,scale,eps);
-    for(auto id:r.route.ids)r.experts.push_back(moe_expert_graph(lookup(id),x,clamp));
-    r.shared=moe_expert_graph(shared,x,shared_clamp);
     Context c;
     auto* sigmoid=ggml_sigmoid(c,moe_graph_detail::project(c,shared_gate,f32(c,x,x.size())));
     ggml_tensor* routed=nullptr;
@@ -66,6 +61,15 @@ MoeResult moe_forward_graph(const DenseProjection& router,const DenseProjection&
     }
     auto* output=ggml_add(c,routed,ggml_mul(c,f32(c,r.shared.output,x.size()),sigmoid));
     compute(c,output);r.shared_gate=get(sigmoid).at(0);r.routed=get(routed);r.output=get(output);return r;
+}
+template<class Lookup>
+MoeResult moe_forward_graph(const DenseProjection& router,const DenseProjection& shared_gate,
+                            const MoeExpert& shared,Lookup lookup,const std::vector<float>& x,
+                            size_t k,float scale,float eps,float clamp,float shared_clamp) {
+    MoeResult r;r.route=moe_route_graph(router,x,k,scale,eps);
+    for(auto id:r.route.ids)r.experts.push_back(moe_expert_graph(lookup(id),x,clamp));
+    r.shared=moe_expert_graph(shared,x,shared_clamp);
+    return moe_finish_graph(std::move(r),shared_gate,x,k);
 }
 }
 #endif
