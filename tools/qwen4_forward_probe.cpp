@@ -40,6 +40,7 @@
 #include <cerrno>
 #include <memory>
 #include <cstdlib>
+#include <future>
 #include "qwen4_forward_trace.hpp"
 
 using namespace strata;
@@ -193,6 +194,40 @@ using ForwardQsaState=QsaGraphState;
 #else
 using ForwardQsaState=QsaState;
 #endif
+// Row blocks are independent. Retain the original dot and activation pack in
+// each worker; only the vocabulary projection is parallelized.
+static Vec project_head(const DenseProjection& m,const Vec& x,size_t threads){
+    if(threads==1)return m.project(x,1);
+    const size_t stride=m.validate();
+    if(!threads||threads>m.out)throw std::invalid_argument("invalid head thread count");
+    std::vector<std::future<Vec>> jobs;
+    for(size_t t=0;t<threads;++t){
+        const size_t first=m.out*t/threads,last=m.out*(t+1)/threads;
+        DenseProjection part{m.type,m.data+first*stride,(last-first)*stride,m.in,last-first};
+        jobs.push_back(std::async(std::launch::async,[part,&x]{return part.project(x,1);}));
+    }
+    Vec result;result.reserve(m.out);
+    for(auto& job:jobs){auto v=job.get();result.insert(result.end(),v.begin(),v.end());}
+    if(result.size()!=m.out)throw std::runtime_error("parallel head output size");
+    return result;
+}
+struct ForwardProfile {
+    using Clock=std::chrono::steady_clock;
+    enum Stage{EMBED,PLE,HC_ATTN,GDN,QSA,HC_FFN,MOE,RESIDUAL,HC_HEAD,LOGITS,COUNT};
+    bool enabled=std::getenv("STRATA_Q4_PROFILE")&&std::string(std::getenv("STRATA_Q4_PROFILE"))=="1";
+    std::array<double,COUNT> seconds{};
+    Clock::time_point last;
+    void begin(){if(enabled)last=Clock::now();}
+    void mark(Stage stage){if(enabled){auto now=Clock::now();seconds[stage]+=std::chrono::duration<double>(now-last).count();last=now;}}
+    void report(size_t tokens)const{
+        if(!enabled)return;
+        const char* names[]={"embedding","ple","hc_attention","gdn","qsa","hc_ffn","moe","residual","hc_head","logits"};
+        double total=0;for(double v:seconds)total+=v;
+        for(size_t i=0;i<COUNT;++i)
+            std::cout<<"PROFILE stage="<<names[i]<<" seconds="<<seconds[i]<<" ms_per_token="<<1000*seconds[i]/tokens<<" percent="<<(total?100*seconds[i]/total:0)<<'\n';
+        std::cout<<"PROFILE_TOTAL tokens="<<tokens<<" seconds="<<total<<" tok_s="<<tokens/total<<std::endl;
+    }
+};
 struct Forward {
     const Resident& w; const GgufFile& g;
     float eps,scale,renorm;
@@ -206,10 +241,12 @@ struct Forward {
     std::array<ForwardQsaState,L> qsa;
     int32_t prev1=-1,prev2=-1;
     size_t pos=0;
-    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false):w(weights),g(model),
+    ForwardProfile profile;
+    size_t head_threads;
+    Forward(const Resident& weights,const GgufFile& model,bool force_cpu=false,size_t threads=1):w(weights),g(model),
         eps(float(meta(g,"qwen4exp.attention.layer_norm_rms_epsilon").f)),
         scale(opt(g,"qwen4exp.expert_weights_scale")),renorm(opt(g,"qwen4exp.expert_weights_norm_eps")),
-        cfg(hash_config(g)),hash(cfg) {
+        cfg(hash_config(g)),hash(cfg),head_threads(threads) {
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         size_t limit=30, used=0;
         const std::string mode=std::getenv("STRATA_Q4_CUDA_GDN_MODE")?std::getenv("STRATA_Q4_CUDA_GDN_MODE"):"FULL";
@@ -255,12 +292,14 @@ struct Forward {
     }
     Vec step(int32_t id,bool trace,Q4Trace& dump) {
         if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
+        profile.begin();
         auto& t=w.get("token_embd.weight",{N,V});
         if(t.info.type!=8)throw std::runtime_error("unexpected embedding");
         Vec emb(N);size_t stride=N/32*34;
         decode_embedding_row(8,t.data.get()+size_t(id)*stride,stride,emb.data(),N);
         Vec x=hc_init(emb);
         dump.put(pos,"hc_init",x);
+        profile.mark(ForwardProfile::EMBED);
         for(size_t i=0;i<L;++i) {
             std::string p="blk."+std::to_string(i)+".";
             auto proj=[&](const char* name,size_t in,size_t out,const Vec& a){return w.mat(p+name,in,out).project(a,1);};
@@ -279,10 +318,12 @@ struct Forward {
                 dump.put(pos,"ple_gated_value-1",pr.gated);
                 dump.put(pos,"ple_conv_out-1",pr.conv);
                 x=std::move(pr.output);
+                profile.mark(ForwardProfile::PLE);
             }
             auto att=mix(w,p+"hc_attn",x,eps,true);Vec out;
             const std::string suffix="-"+std::to_string(i);
             dump.put(pos,"hc_mixed"+suffix,att.mixed);
+            profile.mark(ForwardProfile::HC_ATTN);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
             if(gpu_gdn[i]&&gpu_state_only){
                 using G=GdnWeights;
@@ -352,9 +393,11 @@ struct Forward {
                 out=proj("attn_output.weight",Q::H*Q::D,N,r.gated);
                 dump.put(pos,"attn_output"+suffix,out);
             }
+            profile.mark(i%4==3?ForwardProfile::QSA:ForwardProfile::GDN);
             x=combine(x,out,att);
             auto f=mix(w,p+"hc_ffn",x,eps,true);
             dump.put(pos,"hc_mixed"+suffix,f.mixed);
+            profile.mark(ForwardProfile::HC_FFN);
             MoeExpert shared{w.mat(p+"ffn_gate_shexp.weight",N,F),w.mat(p+"ffn_up_shexp.weight",N,F),
                 w.mat(p+"ffn_down_shexp.weight",F,N)};
             auto lookup=[&](size_t e){return MoeExpert{w.expert(p+"ffn_gate_exps.weight",N,F,e),
@@ -368,14 +411,18 @@ struct Forward {
             dump.put(pos,"ffn_moe_probs"+suffix,m.route.probs);
             dump.put(pos,"ffn_moe_topk"+suffix,Vec(m.route.ids.begin(),m.route.ids.end()));
             dump.put(pos,"ffn_out"+suffix,m.output);
+            profile.mark(ForwardProfile::MOE);
             x=combine(x,m.output,f);
             dump.put(pos,"l_last"+suffix,x);
             double ss=0;for(float v:x){if(!std::isfinite(v))throw std::runtime_error("nonfinite residual "+p);ss+=double(v)*v;}
             if(trace)std::cout<<"LAYER "<<i<<" rms="<<std::sqrt(ss/x.size())<<std::endl;
+            profile.mark(ForwardProfile::RESIDUAL);
         }
         auto f=mix(w,"output_hc",x,eps,false);
         dump.put(pos,"result_norm",f.mixed);
-        auto logits=w.mat(g.find("output.weight")?"output.weight":"token_embd.weight",N,V).project(f.mixed,1);
+        profile.mark(ForwardProfile::HC_HEAD);
+        auto logits=project_head(w.mat(g.find("output.weight")?"output.weight":"token_embd.weight",N,V),f.mixed,head_threads);
+        profile.mark(ForwardProfile::LOGITS);
         prev2=prev1;prev1=id;++pos;return logits;
     }
 };
@@ -441,11 +488,23 @@ int main(int argc,char** argv) {
 #endif
         if(paired&&(!*paired||std::string(paired)==argv[2]||std::ifstream(paired,std::ios::binary).good()))
             throw std::runtime_error("invalid or existing paired CPU output");
+        size_t head_threads=1;
+        if(const char* v=std::getenv("STRATA_Q4_HEAD_THREADS")){
+            size_t end=0;head_threads=std::stoul(v,&end);
+            if(end!=std::strlen(v)||head_threads<1||head_threads>32)throw std::runtime_error("head threads must be 1..32");
+        }
+        const char* serial=std::getenv("STRATA_Q4_SERIAL_HEAD_OUTPUT");
+        if(serial&&(!*serial||paired||head_threads==1||std::string(serial)==argv[2]||std::ifstream(serial,std::ios::binary).good()))
+            throw std::runtime_error("invalid or existing serial head output");
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+        if(serial)throw std::runtime_error("serial head comparison requires CPU-only build");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu){
+        auto run=[&](const char* path,bool force_cpu,size_t threads){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
-            Q4Trace dump(path);Forward f(r,g,force_cpu);
+            std::cout<<"HEAD_THREADS="<<threads<<std::endl;
+            Q4Trace dump(path);Forward f(r,g,force_cpu,threads);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
             for(size_t i=0;i<ids.size();++i) {
@@ -457,14 +516,16 @@ int main(int argc,char** argv) {
                 std::cout<<"TOKEN pos="<<i<<" id="<<ids[i]<<" argmax="<<best<<" logit="<<logits[best]
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
             }
+            f.profile.report(ids.size());
             dump.finish();
             out.close();if(!out)throw std::runtime_error("logits close failed");
             std::cout<<"FORWARD_RUN_END output="<<path<<std::endl;
         };
         // Recreate every recurrent, PLE and QSA state for each run. Shared
         // host weights are immutable; the CPU run creates no GPU GDN state.
-        if(paired)run(paired,true);
-        run(argv[2],false);
+        if(paired)run(paired,true,head_threads);
+        if(serial)run(serial,true,1);
+        run(argv[2],false,head_threads);
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
