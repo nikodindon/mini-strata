@@ -218,8 +218,15 @@ struct Forward {
                 a.iq_norm=small("indexer.q_norm.weight",{Q::I});a.ik_norm=small("indexer.k_norm.weight",{Q::I});
                 qsa[i].append(a,proj("attn_k.weight",N,Q::HK*Q::D,att.mixed),
                     proj("attn_v.weight",N,Q::HK*Q::D,att.mixed),proj("indexer.k_proj.weight",N,Q::I,att.mixed));
-                auto r=qsa[i].query(a,proj("attn_q.weight",N,2*Q::H*Q::D,att.mixed),
-                    proj("indexer.q_proj.weight",N,Q::IH*Q::I,att.mixed));
+                auto q=proj("attn_q.weight",N,2*Q::H*Q::D,att.mixed);
+                auto iq=proj("indexer.q_proj.weight",N,Q::IH*Q::I,att.mixed);
+#ifdef STRATA_Q4_LLAMA_QSA_GRAPH
+                // Match the reference's padded KV geometry. Padding is masked,
+                // not additional logical history. Retain the dense-only limit.
+                auto r=qsa[i].query_batched(a,q,iq,256,true);
+#else
+                auto r=qsa[i].query(a,q,iq);
+#endif
                 dump.put(pos,"Qcur"+suffix,r.q);
                 dump.put(pos,"attn_pregate"+suffix,r.pregate);
                 dump.put(pos,"attn_gated"+suffix,r.gated);
@@ -300,7 +307,7 @@ int main(int argc,char** argv) {
         std::cout<<"MOE_MODE=NATIVE_SCALAR"<<std::endl;
 #endif
 #ifdef STRATA_Q4_LLAMA_QSA_GRAPH
-        std::cout<<"QSA_MODE=GGML_GRAPH_SHORT_DENSE_DIAGNOSTIC"<<std::endl;
+        std::cout<<"QSA_MODE=GGML_GRAPH_SHORT_DENSE_PAD256_FUSED_DIAGNOSTIC"<<std::endl;
 #else
         std::cout<<"QSA_MODE=NATIVE_SCALAR"<<std::endl;
 #endif
