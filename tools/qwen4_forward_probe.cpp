@@ -499,11 +499,26 @@ int main(int argc,char** argv) {
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         if(serial)throw std::runtime_error("serial head comparison requires CPU-only build");
 #endif
+        const std::string access=std::getenv("STRATA_Q4_WEIGHT_ACCESS")?std::getenv("STRATA_Q4_WEIGHT_ACCESS"):"COPY";
+        if(access!="COPY"&&access!="BORROW")throw std::runtime_error("invalid weight access mode");
+        const char* copy=std::getenv("STRATA_Q4_COPY_WEIGHTS_OUTPUT");
+        if(copy&&(!*copy||access!="BORROW"||serial||paired||std::string(copy)==argv[2]||std::ifstream(copy,std::ios::binary).good()))
+            throw std::runtime_error("invalid or existing copy weights output");
+#if !defined(STRATA_Q4_LLAMA_HC_GRAPH) || !defined(STRATA_Q4_LLAMA_MOE_GRAPH) || defined(STRATA_Q4_CUDA_GDN_CHAIN)
+        if(copy||access!="COPY")throw std::runtime_error("borrow comparison requires CPU HC/MoE graph build");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
+#if defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_LLAMA_MOE_GRAPH)
+            hc_graph_detail::weight_access={};
+            hc_graph_detail::weight_access.borrow=borrow;
+#else
+            (void)borrow;
+#endif
+            std::cout<<"WEIGHT_ACCESS="<<(borrow?"BORROW":"COPY")<<std::endl;
             Q4Trace dump(path);Forward f(r,g,force_cpu,threads);
             std::ofstream out(path,std::ios::binary|std::ios::trunc);
             if(!out)throw std::runtime_error("cannot open logits file");
@@ -517,6 +532,11 @@ int main(int argc,char** argv) {
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
             }
             f.profile.report(ids.size());
+#if defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_LLAMA_MOE_GRAPH)
+            const auto& wa=hc_graph_detail::weight_access;
+            std::cout<<"WEIGHT_ACCESS_TOTAL borrowed_tensors="<<wa.borrowed_tensors<<" borrowed_bytes="<<wa.borrowed_bytes
+                     <<" copied_tensors="<<wa.copied_tensors<<" copied_bytes="<<wa.copied_bytes<<std::endl;
+#endif
             dump.finish();
             out.close();if(!out)throw std::runtime_error("logits close failed");
             std::cout<<"FORWARD_RUN_END output="<<path<<std::endl;
@@ -525,7 +545,8 @@ int main(int argc,char** argv) {
         // host weights are immutable; the CPU run creates no GPU GDN state.
         if(paired)run(paired,true,head_threads);
         if(serial)run(serial,true,1);
-        run(argv[2],false,head_threads);
+        if(copy)run(copy,true,head_threads,false);
+        run(argv[2],false,head_threads,access=="BORROW");
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
