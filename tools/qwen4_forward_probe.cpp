@@ -597,12 +597,24 @@ int main(int argc,char** argv) {
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         if(trunk_serial||trunk_threads!=1)throw std::runtime_error("trunk pool comparison requires CPU-only build");
 #endif
+        const std::string graph_mode=std::getenv("STRATA_Q4_GRAPH_POOL")?std::getenv("STRATA_Q4_GRAPH_POOL"):"0";
+        if(graph_mode!="0"&&graph_mode!="1")throw std::runtime_error("graph pool must be 0 or 1");
+        const char* ephemeral=std::getenv("STRATA_Q4_EPHEMERAL_GRAPH_OUTPUT");
+        if(ephemeral&&(!*ephemeral||graph_mode!="1"||serial||paired||copy||trunk_serial||std::string(ephemeral)==argv[2]||std::ifstream(ephemeral,std::ios::binary).good()))
+            throw std::runtime_error("invalid or existing ephemeral graph output");
+#if !defined(STRATA_Q4_PERSISTENT_GRAPH_POOL) || !defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_CUDA_GDN_CHAIN)
+        if(ephemeral||graph_mode!="0")throw std::runtime_error("persistent graph comparison requires CPU graph pool build");
+#endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32");
-        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1){
+        auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
             std::cout<<"TRUNK_THREADS="<<trunk<<std::endl;
+            std::cout<<"GRAPH_POOL="<<(graph_pool?"PERSISTENT":"EPHEMERAL")<<std::endl;
+#ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
+            hc_graph_detail::GraphExecutor graph_executor(graph_pool);
+#endif
 #if defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_LLAMA_MOE_GRAPH)
             hc_graph_detail::weight_access={};
             hc_graph_detail::weight_access.borrow=borrow;
@@ -623,6 +635,10 @@ int main(int argc,char** argv) {
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
             }
             f.profile.report(ids.size());
+#ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
+            std::cout<<"GRAPH_POOL_TOTAL calls="<<graph_executor.calls<<" workspace_grows="<<graph_executor.grows
+                     <<" workspace_bytes="<<graph_executor.workspace.size()*sizeof(std::max_align_t)<<std::endl;
+#endif
             std::cout<<"TRUNK_POOL_TOTAL parallel_calls="<<f.trunk_pool.parallel_calls<<" parallel_bytes="<<f.trunk_pool.parallel_bytes<<std::endl;
 #if defined(STRATA_Q4_LLAMA_HC_GRAPH) || defined(STRATA_Q4_LLAMA_MOE_GRAPH)
             const auto& wa=hc_graph_detail::weight_access;
@@ -639,7 +655,8 @@ int main(int argc,char** argv) {
         if(serial)run(serial,true,1);
         if(copy)run(copy,true,head_threads,false);
         if(trunk_serial)run(trunk_serial,true,head_threads,access=="BORROW",1);
-        run(argv[2],false,head_threads,access=="BORROW",trunk_threads);
+        if(ephemeral)run(ephemeral,true,head_threads,access=="BORROW",trunk_threads,false);
+        run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1");
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         std::cout<<"QWEN4 HYBRID GDN FORWARD: COMPLETE (diagnostic)"<<std::endl;
 #else
