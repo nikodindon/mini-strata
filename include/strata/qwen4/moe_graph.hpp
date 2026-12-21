@@ -9,9 +9,7 @@ namespace strata::qwen4 {
 namespace moe_graph_detail {
 inline ggml_tensor* weight(ggml_context* c,const DenseProjection& m) {
     m.validate();
-    auto* a=ggml_new_tensor_2d(c,static_cast<ggml_type>(m.type),m.in,m.out);
-    if(ggml_nbytes(a)!=m.bytes)throw std::runtime_error("MoE graph weight shape");
-    std::memcpy(a->data,m.data,m.bytes);return a;
+    return hc_graph_detail::resident_weight(c,m.type,m.in,m.out,m.data,m.bytes);
 }
 inline ggml_tensor* project(ggml_context* c,const DenseProjection& m,ggml_tensor* x) {
     return ggml_mul_mat(c,weight(c,m),x);
