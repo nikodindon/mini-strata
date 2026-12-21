@@ -55,21 +55,29 @@ std::vector<float> read(const float* p,size_t n){
 struct CudaGdnLayer::Impl {
     std::unique_ptr<Matrix> qkvz,ba,out;
     float eps;
+    bool projections_only;
     Device<float> dx,projected,packed,state,history,recurrent,dy,conv,dt,aa,norm;
     Device<uint8_t> scratch;
-    Impl(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only)
+    Impl(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only,bool proj_only)
         :qkvz(state_only?nullptr:std::make_unique<Matrix>(q,N,W::C+W::V)),
         ba(state_only?nullptr:std::make_unique<Matrix>(b,N,2*W::HV)),
         out(state_only?nullptr:std::make_unique<Matrix>(o,W::V,N)),eps(w.eps),
-        dx(N),projected(IN),packed(IN),state(S),history(H),recurrent(OUT),dy(N),
-        conv(W::K*W::C),dt(W::HV),aa(W::HV),norm(W::D),
+        projections_only(proj_only),
+        dx(N),projected(IN),packed(proj_only?1:IN),state(proj_only?1:S),
+        history(proj_only?1:H),recurrent(proj_only?W::V:OUT),dy(N),
+        conv(proj_only?1:W::K*W::C),dt(proj_only?1:W::HV),
+        aa(proj_only?1:W::HV),norm(proj_only?1:W::D),
         scratch(state_only?1:std::max({qkvz->pack_bytes,ba->pack_bytes,out->pack_bytes})){
+        if(state_only&&proj_only)throw std::runtime_error("conflicting GPU GDN modes");
         w.validate();
-        upload(conv,w.conv);upload(dt,w.dt);upload(aa,w.a);upload(norm,w.norm);
-        check(cudaMemset(state.p,0,S*sizeof(float)));
-        check(cudaMemset(history.p,0,H*sizeof(float)));
+        if(!projections_only){
+            upload(conv,w.conv);upload(dt,w.dt);upload(aa,w.a);upload(norm,w.norm);
+            check(cudaMemset(state.p,0,S*sizeof(float)));
+            check(cudaMemset(history.p,0,H*sizeof(float)));
+        }
     }
     void run_state(){
+        if(projections_only)throw std::runtime_error("GPU state disabled in projections-only mode");
         gdn_prepare_conv<<<(W::C+255)/256,256>>>(history.p,projected.p,conv.p,packed.p);
         check(cudaGetLastError());
         gdn_prepare_heads<<<2*W::HK,W::D>>>(packed.p,projected.p,dt.p,aa.p,eps);
@@ -78,13 +86,13 @@ struct CudaGdnLayer::Impl {
         check(cudaGetLastError());
     }
 };
-CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only)
-    :p(std::make_unique<Impl>(w,q,b,o,state_only)){}
+CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only,bool projections_only)
+    :p(std::make_unique<Impl>(w,q,b,o,state_only,projections_only)){}
 CudaGdnLayer::~CudaGdnLayer()=default;
 CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace){
     if(x.size()!=N)throw std::runtime_error("invalid GPU GDN input");
     auto& d=*p;
-    if(!d.qkvz||!d.ba||!d.out)throw std::runtime_error("full GPU GDN invoked in state-only mode");
+    if(d.projections_only||!d.qkvz||!d.ba||!d.out)throw std::runtime_error("full GPU GDN invoked in split mode");
     upload(d.dx,x);
     d.qkvz->run(d.dx.p,d.scratch.p,d.projected.p);
     d.ba->run(d.dx.p,d.scratch.p,d.projected.p+W::C+W::V);
@@ -98,6 +106,26 @@ CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace){
         r.gated=read(d.recurrent.p+W::V,W::V);
     }
     return r;
+}
+CudaGdnResult CudaGdnLayer::project_input(const std::vector<float>& x){
+    auto& d=*p;
+    if(!d.projections_only||x.size()!=N)
+        throw std::runtime_error("invalid GPU GDN projection input or mode");
+    upload(d.dx,x);
+    d.qkvz->run(d.dx.p,d.scratch.p,d.projected.p);
+    d.ba->run(d.dx.p,d.scratch.p,d.projected.p+W::C+W::V);
+    CudaGdnResult r;
+    r.qkvz=read(d.projected.p,W::C+W::V);
+    r.ba=read(d.projected.p+W::C+W::V,2*W::HV);
+    return r;
+}
+std::vector<float> CudaGdnLayer::project_output(const std::vector<float>& gated){
+    auto& d=*p;
+    if(!d.projections_only||gated.size()!=W::V)
+        throw std::runtime_error("invalid GPU GDN projection output or mode");
+    upload(d.recurrent,gated);
+    d.out->run(d.recurrent.p,d.scratch.p,d.dy.p);
+    return read(d.dy.p,N);
 }
 std::vector<float> CudaGdnLayer::step_state(const std::vector<float>& q,const std::vector<float>& b){
     if(q.size()!=W::C+W::V||b.size()!=2*W::HV)
