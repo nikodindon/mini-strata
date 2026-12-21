@@ -41,6 +41,22 @@ public:
     CudaHeadProjection& operator=(const CudaHeadProjection&)=delete;
     std::vector<float> step(const std::vector<float>& input);
 };
+// All 80 trunk HC matrix pairs share one activation workspace per sequence.
+struct CudaHcWeights {
+    CudaGdnMatrixView down,up;
+    std::vector<float> gamma;
+};
+class CudaHcBank {
+    struct Impl;
+    std::unique_ptr<Impl> p;
+public:
+    explicit CudaHcBank(const std::vector<CudaHcWeights>&,float eps);
+    ~CudaHcBank();
+    CudaHcBank(const CudaHcBank&)=delete;
+    CudaHcBank& operator=(const CudaHcBank&)=delete;
+    // Returns 2048 mixed activations followed by four injection logits.
+    std::vector<float> step(size_t mixer,const std::vector<float>& residual);
+};
 void cuda_gdn_initialize();
 void cuda_gdn_report_memory();
 }
