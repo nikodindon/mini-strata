@@ -57,6 +57,26 @@ public:
     // Returns 2048 mixed activations followed by four injection logits.
     std::vector<float> step(size_t mixer,const std::vector<float>& residual);
 };
+// Short-context dense QSA only. Index selection is unnecessary while all
+// visible positions fit within the reference index budget.
+struct CudaQsaWeights {
+    CudaGdnMatrixView q,k,v,out;
+    std::vector<float> q_norm,k_norm;
+};
+struct CudaQsaResult {
+    std::vector<float> q,pregate,gated,output;
+};
+class CudaQsaBank {
+    struct Impl;
+    std::unique_ptr<Impl> p;
+public:
+    explicit CudaQsaBank(const std::vector<CudaQsaWeights>&,float eps,float base,float scale);
+    ~CudaQsaBank();
+    CudaQsaBank(const CudaQsaBank&)=delete;
+    CudaQsaBank& operator=(const CudaQsaBank&)=delete;
+    CudaQsaResult step(size_t layer,size_t pos,const std::vector<float>& input,bool trace);
+};
 void cuda_gdn_initialize();
 void cuda_gdn_report_memory();
 }
+
