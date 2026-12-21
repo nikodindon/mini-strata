@@ -294,6 +294,14 @@ Next diagnostic: opt-in BOTH_F32 for both HC projections in all 40 trunk layers 
 bash tools/qwen4_probe_hc_precision.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt
 ```
 
+Paired BOTH_F32 desktop run `benchmarks/qwen4/hc-f32-paired.NtorTu`: 160 cached matrices/1,352,663,040 bytes; one resident load 25,025,610,240 bytes; both 128-token runs complete. GPU free 3478 -> 2752 MiB. Same-policy hybrid vs CPU: top1 115/128, top10 1125/1280, KL mean 0.099433249/max 4.27911 (pos 48), min cosine 0.7090676; residual coverage 5120/5120, last-layer mean NRMSE 0.18068118/max 0.6309989, worst residual 0.63139927 at pos 90 layer 23; router overlap 38309/40960. CPU F32 HC vs original llama Q8 HC: top1 114/128, top10 1137/1280, KL mean 0.075647642/max 1.8053. Hybrid F32 HC vs original llama Q8 HC: top1 118/128, top10 1116/1280, KL mean 0.072019511/max 1.97389. CPU forward time 270.699s (0.47285 t/s), hybrid 250.708s (0.510554 t/s), excludes model load but includes diagnostic tracing. At pos 1 first residual NRMSE >1e-4 moved from layer 0 (Q8) to layer 6 (F32), but whole-model metrics did not improve consistently, and hybrid speed was ~45% lower than original Q8 diagnostic. Keep Q8 default; no quality qualification inferred.
+
+Next isolation: optional `STRATA_Q4_CUDA_GDN_MODE=STATE_ONLY` performs QKVZ, beta/alpha and SSM output projections with existing CPU GGML dot path and only convolution, head prep and GDN state/gate on CUDA. No GPU projection matrices allocated in this mode. Native activations in each run, no reference injection. Compare against original CPU Q8 fixture, previously exact against llama.cpp on 128 positions. Wrapper logs residual/router and early-stage trace summaries. Full GPU GDN and Q8 remain default; paired precision wrapper pins FULL. CUDA bridge host control flow compiled/run against stub CUDA operations (including state-only return size and full-mode rejection); shell syntax passed. Actual NVCC kernel build and hardware run pending. This tests whether recurrent rounding alone propagates through the quantized network; it is not an optimized execution policy.
+
+```sh
+STRATA_Q4_CUDA_GDN_MODE=STATE_ONLY bash tools/qwen4_probe_hybrid_gdn.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 30
+```
+
 ## Gate 3 — optimization
 - Measure prefill and decode at short contexts with stable resident footprint. Test expert cache placement, native CPU experts and GPU DP4A, then bounded staging and phase-aware reclaim only when correctness holds.
 - Enable longer contexts and hybrid KV one change at a time; include real RAM/VRAM telemetry. Reuse earlier Q36 techniques only after testing their applicability to this architecture.
