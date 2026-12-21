@@ -400,6 +400,16 @@ python3 tools/qwen4_greedy_alignment.py --self-test
 python3 tools/qwen4_greedy_alignment.py benchmarks/qwen4/greedy.BD6XUy | tee benchmarks/qwen4/greedy.BD6XUy/alignment.log
 ```
 
+User llama.cpp comparison (reported, not reproduced): 20–22 decode t/s with same IQ2_M GGUF on desktop GTX 1650 SUPER, `-ngl 999 -cmoe --moe-cache-mib 500 --moe-cache-cpu-share 0 -lv 4 -fa on --jinja -t 8 -tb 8 -b 128 -ub 128 -np 1 --reasoning on -lzm off --load-mode none -ctk q4_0 -ctv q4_0 -c 100000`. No explicit MTP flag; actual resolved tensor placement, occupied context and MTP state not yet confirmed. Mini-Strata's 6.62 t/s raw continuation is not directly matched to that server workload.
+
+Real greedy alignment: 10 comparable rows, top1 7/10, mean KL CPU||GPU 0.0184908761, max 0.0675905338. First generated divergence row 9: CPU ID 279 p=0.157402353 vs ID 9564 p=0.144818997 (gap 0.0833206177 logits); GPU ID 9564 p=0.185287687 vs ID 279 p=0.115204965. Top10 overlap 10/10 at this row. Ranking change, not quality certification.
+
+Next GPU output head experiment: original Q8_0 output.weight, 2048 x 248320, 540344320 bytes (515.3 MiB), no weight conversion. Allocate after 1536 MiB expert cache and enforce 256 MiB CUDA reserve including scratch; quantize input and use existing SM75 DP4A kernel, return full F32 vocabulary to CPU. Compare CPU vs GPU head on identical 128 input IDs with one resident host load, fresh states/cache, same 8 head/trunk workers in both runs. Check matching expert cache counters (not proof of state parity), compare all head logits and report measured head and total throughput. Fixed order, isolated head change; no GPU quality certification. Shell syntax verified; real CUDA compilation and desktop execution pending. Not yet an optimized output kernel, and no promised throughput gain.
+
+```sh
+bash tools/qwen4_profile_cuda_head.sh "$MODEL" /mnt/data/sda1/llama.cpp2 benchmarks/qwen4/text128.I2miJt 1536
+```
+
 ## Gate 4 — server and coding reliability
 - API smoke, exact long tool payload round-trip (streamed and nonstreamed), repeated tool calls with reuse off/on, clean reset, compaction, identical llama.cpp comparator.
 - Require syntax checks and completion on a small coding task and a larger original falling-block puzzle; record total generated tokens, retries, tool result and end-to-end time as well as tok/s.
