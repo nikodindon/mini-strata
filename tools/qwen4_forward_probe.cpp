@@ -354,7 +354,8 @@ struct Forward {
     bool gpu_state_only=false,gpu_projections_only=false;
     std::unique_ptr<CudaHeadProjection> gpu_head;
     std::unique_ptr<CudaHcBank> gpu_hc;
-    bool direct=false,packed_gdn=false;
+    bool direct=false,packed_gdn=false,packed_qsa=false;
+    QsaPackStats qsa_stats{};
     std::array<unsigned,3> packed_calls{};
     HcHandoff link;
     std::unique_ptr<CudaQsaBank> gpu_qsa;
@@ -453,6 +454,7 @@ struct Forward {
                 const auto p="blk."+std::to_string(i)+".";
                 auto view=[&](const char* name,size_t in,size_t out){
                     auto m=w.mat(p+name,in,out);
+                    std::cout<<"CUDA_QSA_MATRIX "<<p<<name<<" type="<<m.type<<std::endl;
                     return CudaGdnMatrixView{m.type,m.data,m.bytes,m.in,m.out};
                 };
                 weights.push_back({view("attn_q.weight",N,2*Q::H*Q::D),
@@ -595,7 +597,7 @@ struct Forward {
             }
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
             else if(gpu_qsa){
-                auto r=gpu_qsa->step(i/4,pos,att.mixed,dump.enabled(),link.data());
+                auto r=gpu_qsa->step(i/4,pos,att.mixed,dump.enabled(),link.data(),packed_qsa?&qsa_stats:nullptr);
                 if(direct)link.finish(2*i,r.output,att.inject);
                 dump.put(pos,"Qcur"+suffix,r.q);
                 dump.put(pos,"attn_pregate"+suffix,r.pregate);
@@ -892,7 +894,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool kpack_mode=mode&&std::string(mode)=="KPACK";
+        const bool qsapack=mode&&std::string(mode)=="QSAPACK";
+        const bool kpack_mode=qsapack||(mode&&std::string(mode)=="KPACK");
         const bool sharedplanes=kpack_mode||(mode&&std::string(mode)=="SHAREDPLANES");
         const bool hcplanes=sharedplanes||(mode&&std::string(mode)=="HCPLANES");
         const bool planes_mode=hcplanes||(mode&&std::string(mode)=="PLANES");
@@ -915,7 +918,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -991,7 +994,8 @@ int main(int argc,char** argv) {
                                 if(kpack_mode||timed)f.gpu_experts->enable_shared_planes();
                                 ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
                                 std::cout<<"SHARED_PLANES matrices="<<((kpack_mode||timed)?120:0)<<" setup_ms="<<((kpack_mode||timed)?ms:0)<<std::endl;
-                                f.packed_gdn=kpack_mode&&timed;
+                                f.packed_gdn=kpack_mode&&(qsapack||timed);
+                                f.packed_qsa=qsapack&&timed;
                             }
                         }
                     }
@@ -1075,6 +1079,9 @@ int main(int argc,char** argv) {
                 const auto n=f.direct?evaluated:0;
                 if(f.link.data()||f.link.gdn!=30*n||f.link.qsa!=10*n||f.link.moe!=40*n)
                     throw std::runtime_error("incomplete HC handoffs");
+                if(qsapack)std::cout<<"QSA_KPACK enabled="<<int(f.packed_qsa)
+                    <<" q4="<<f.qsa_stats.calls[0]<<" q5="<<f.qsa_stats.calls[1]
+                    <<" q6="<<f.qsa_stats.calls[2]<<" reused="<<f.qsa_stats.reused<<std::endl;
                 if(kpack_mode)std::cout<<"GDN_KPACK enabled="<<int(f.packed_gdn)
                     <<" q4="<<f.packed_calls[0]<<" q5="<<f.packed_calls[1]<<" q6="<<f.packed_calls[2]<<std::endl;
                 std::cout<<"HC_DIRECT enabled="<<int(f.direct)<<" gdn="<<f.link.gdn

@@ -6,9 +6,9 @@
 
 **Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe currently replays 128 fixed positions. Its throughput excludes output writing and token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
 
-## Current experiment · V7.10
+## Current experiment · V7.11
 
-[Decode four Q4_K, Q5_K or Q6_K GDN weights at a time](docs/QWEN4_KPACK.md) with the optional `kpack` mode. Both variants retain [V7.9 shared experts](docs/QWEN4_SHARED_PLANES.md).
+[Benchmark packed QSA projections and reuse quantized activations](docs/QWEN4_QSAPACK.md) with the optional `qsapack` mode. Both variants retain [V7.10 GDN projections](docs/QWEN4_KPACK.md).
 
 [Historical Ornith instructions](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.md) describe the previous model and server.
 

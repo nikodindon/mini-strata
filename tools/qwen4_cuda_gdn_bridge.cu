@@ -43,6 +43,9 @@ struct Matrix {
     void run(const float* x,uint8_t* scratch,float* y,std::array<unsigned,3>* calls=nullptr)const{
         const uint8_t* a=reinterpret_cast<const uint8_t*>(x);
         if(at){launch_pack(at,x,in,scratch);a=scratch;}
+        project(a,y,calls);
+    }
+    void project(const uint8_t* a,float* y,std::array<unsigned,3>* calls)const{
         if(calls&&type>=12&&type<=14){
             int blocks=(out+3)/4;
             switch(type){
@@ -438,7 +441,7 @@ struct CudaQsaBank::Impl {
 CudaQsaBank::CudaQsaBank(const std::vector<CudaQsaWeights>& w,float eps,float base,float scale)
     :p(std::make_unique<Impl>(w,eps,base,scale)){}
 CudaQsaBank::~CudaQsaBank()=default;
-CudaQsaResult CudaQsaBank::step(size_t l,size_t pos,const std::vector<float>& x,bool trace,float* hc){
+CudaQsaResult CudaQsaBank::step(size_t l,size_t pos,const std::vector<float>& x,bool trace,float* hc,QsaPackStats* stats){
     using namespace qsa_cuda_detail;
     auto& d=*p;
     if(l>=d.layers.size()||pos>=CAP||(hc?(!x.empty()||trace):x.size()!=NQ)||d.layers[l]->used!=pos)
@@ -447,13 +450,32 @@ CudaQsaResult CudaQsaBank::step(size_t l,size_t pos,const std::vector<float>& x,
     if(!hc)upload(d.dx,x);
     const float* input=hc?hc:d.dx.p;
     float* output=hc?hc:d.dy.p;
-    m.q.run(input,d.scratch.p,d.qgate.p);
-    m.k.run(input,d.scratch.p,d.rawk.p);
-    m.v.run(input,d.scratch.p,v+pos*KV);
+    if(stats){
+        // All three projections read this layer's same 2048 floats on
+        // one stream. F32 reads input directly and leaves scratch intact.
+        uint32_t cached=0;
+        auto project_input=[&](const Matrix& mat,float* dst){
+            if(mat.at){
+                if(cached==mat.at)++stats->reused;
+                else{
+                    launch_pack(mat.at,input,NQ,d.scratch.p);
+                    cached=mat.at;
+                }
+            }
+            mat.project(mat.at?d.scratch.p:reinterpret_cast<const uint8_t*>(input),dst,&stats->calls);
+        };
+        project_input(m.q,d.qgate.p);
+        project_input(m.k,d.rawk.p);
+        project_input(m.v,v+pos*KV);
+    }else{
+        m.q.run(input,d.scratch.p,d.qgate.p);
+        m.k.run(input,d.scratch.p,d.rawk.p);
+        m.v.run(input,d.scratch.p,v+pos*KV);
+    }
     norm_rope<<<HK,D>>>(d.rawk.p,m.kn,k+pos*KV,D,pos,d.eps,d.base);check(cudaGetLastError());
     norm_rope<<<HQ,D>>>(d.qgate.p,m.qn,d.q.p,2*D,pos,d.eps,d.base);check(cudaGetLastError());
     attention<<<HQ,D>>>(d.q.p,d.qgate.p,k,v,pos+1,d.scale,d.pre.p,d.gated.p);check(cudaGetLastError());
-    m.out.run(d.gated.p,d.scratch.p,output);
+    m.out.run(d.gated.p,d.scratch.p,output,stats?&stats->calls:nullptr);
     CudaQsaResult r;r.output=read(output,hc?NQ+4:NQ);
     if(trace){r.q=read(d.q.p,Q);r.pregate=read(d.pre.p,Q);r.gated=read(d.gated.p,Q);}
     ++m.used;return r;

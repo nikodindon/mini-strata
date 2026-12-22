@@ -73,6 +73,10 @@ struct CudaQsaWeights {
 struct CudaQsaResult {
     std::vector<float> q,pregate,gated,output;
 };
+struct QsaPackStats {
+    std::array<unsigned,3> calls{};
+    unsigned reused=0;
+};
 class CudaQsaBank {
     struct Impl;
     std::unique_ptr<Impl> p;
@@ -81,7 +85,8 @@ public:
     ~CudaQsaBank();
     CudaQsaBank(const CudaQsaBank&)=delete;
     CudaQsaBank& operator=(const CudaQsaBank&)=delete;
-    CudaQsaResult step(size_t layer,size_t pos,const std::vector<float>& input,bool trace,float* hc=nullptr);
+    CudaQsaResult step(size_t layer,size_t pos,const std::vector<float>& input,bool trace,float* hc=nullptr,
+                       QsaPackStats* stats=nullptr);
 };
 void cuda_gdn_initialize();
 void cuda_gdn_report_memory();

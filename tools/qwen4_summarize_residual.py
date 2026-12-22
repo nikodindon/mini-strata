@@ -123,6 +123,27 @@ def kpack_profile(field, log, active):
     return sorted(mats), counts
 
 
+def qsapack_profile(field, log, active):
+    mats = re.findall(r"^CUDA_QSA_MATRIX blk\.(\d+)\.attn_(q|k|v|output)\.weight type=(\d+)$", log, re.M)
+    layers = range(3,40,4)
+    roles = ("q","k","v","output")
+    types = {(int(l),role):int(t) for l,role,t in mats}
+    require(len(mats)==40 and set(types)=={(l,r) for l in layers for r in roles}, "invalid QSA inventory")
+    require(set(types.values()) <= {0,8,12,13,14}, "unsupported QSA type")
+    counts = tuple(list(types.values()).count(t) for t in (12,13,14))
+    reused = 0
+    for layer in layers:
+        # F32 consumes the original vector. K formats all consume Q8_K.
+        formats = [types[layer,r] for r in roles[:3]]
+        packed = [8 if t==8 else 15 for t in formats if t]
+        reused += sum(x==y for x,y in zip(packed,packed[1:]))
+    require(sum(counts)+reused>0, "no compatible QSA projections")
+    actual = tuple(map(int, field(r"QSA_KPACK enabled=([01]) q4=(\d+) q5=(\d+) q6=(\d+) reused=(\d+)$")))
+    expected = (int(active), *(128*n*int(active) for n in (*counts,reused)))
+    require(actual==expected, "wrong QSA packed calls or reuse count")
+    return types, counts, reused
+
+
 def direct_profile(field, active):
     counts = tuple(map(int, field(r"HC_DIRECT enabled=([01]) gdn=(\d+) qsa=(\d+) moe=(\d+)$")))
     require(counts == ((1,3840,1280,5120) if active else (0,0,0,0)), "invalid HC handoff counts")
@@ -164,7 +185,10 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False, kpack=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False, kpack=False, qsapack=False):
+    kpack = kpack or qsapack
+    qsa_inventory = None
+    qsa_ms = [[], []]
     sharedplanes = sharedplanes or kpack
     inventory = None
     gdn_ms = [[], []]
@@ -244,7 +268,14 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                                 if sharedplanes:
                                     extra = hcplanes_profile(field, kpack or timed, shared=True)
                                     if kpack:
-                                        mats, counts = kpack_profile(field, log, timed)
+                                        mats, counts = kpack_profile(field, log, qsapack or timed)
+                                        if qsapack:
+                                            types, qcounts, reuse = qsapack_profile(field, log, timed)
+                                            if qsa_inventory is None:
+                                                qsa_inventory = types
+                                            require(types == qsa_inventory, "changed QSA inventory")
+                                            if i:
+                                                qsa_ms[int(timed)].append(float(field(r"PROFILE stage=qsa seconds=\S+ ms_per_token=(\S+) ")))
                                         if inventory is None:
                                             inventory = mats
                                         require(mats == inventory, "changed GDN inventory")
@@ -281,7 +312,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if kpack:
+                    if qsapack:
+                        label = "QSAPACK" if timed else "KPACK"
+                    elif kpack:
                         label = "KPACK" if timed else "SHAREDPLANES"
                     elif sharedplanes:
                         label = "SHAREDPLANES" if timed else "HCPLANES"
@@ -331,6 +364,14 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
             cache = policies[0]["full"]
             if kpack:
                 ga, gb = map(statistics.mean,gdn_ms)
+                if qsapack:
+                    qa, qb = map(statistics.mean,qsa_ms)
+                    print(f"QSAPACK_CHECK q4={qcounts[0]} q5={qcounts[1]} q6={qcounts[2]} calls={128*sum(qcounts)} "
+                          f"reused={128*reuse} gdn_calls={128*sum(counts)} upload_mib_pos={cache['upload_mib_pos']:.3f}")
+                    print(f"QSAPACK_ABBA kpack_pos_s={128/a:.4f} qsapack_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                          f"qsa_a_ms_pos={qa:.5f} qsa_b_ms_pos={qb:.5f} attn_saved_ms_pos={aa-ba:.5f} "
+                          f"saved_ms_pos={(a-b)*1000/128:.5f} gain_with_setup_pct={((a+sa/1000)/(b+sb/1000)-1)*100:.2f}")
+                    return
                 print(f"KPACK_CHECK q4={counts[0]} q5={counts[1]} q6={counts[2]} calls={128*sum(counts)} "
                       f"decay4_hits={cache['hits']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
                 print(f"KPACK_ABBA sharedplanes_pos_s={128/a:.4f} kpack_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
@@ -431,4 +472,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes", kpack=mode == "kpack")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes", kpack=mode == "kpack", qsapack=mode == "qsapack")
