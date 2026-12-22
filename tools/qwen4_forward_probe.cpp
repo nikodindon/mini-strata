@@ -891,7 +891,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool direct_mode=mode&&std::string(mode)=="DIRECT";
+        const bool decay_mode=mode&&std::string(mode)=="DECAY";
+        const bool direct_mode=decay_mode||(mode&&std::string(mode)=="DIRECT");
         const bool shared_first=direct_mode||(mode&&std::string(mode)=="SHARED");
         const bool batch=shared_first||(mode&&std::string(mode)=="BATCH");
         const bool grouped=batch||(mode&&std::string(mode)=="GROUPED");
@@ -909,7 +910,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -961,13 +962,14 @@ int main(int argc,char** argv) {
                 f.route_log=&routes;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
                 if(overlap&&(grouped||timed))f.gpu_experts->enable_overlap(grouped&&(batch||timed));
-                if(batch&&(shared_first||timed))f.gpu_experts->enable_batch_cache(payloads,shared_first&&(direct_mode||timed));
+                if(batch&&(shared_first||timed))f.gpu_experts->enable_batch_cache(payloads,shared_first&&(direct_mode||timed),decay_mode&&timed);
                 if(direct_mode){
                     if(dump.enabled()||!f.gpu_hc||!f.gpu_qsa||!f.resident_moe||f.gpu_state_only||f.gpu_projections_only)
                         throw std::runtime_error("DIRECT requires full untraced CUDA trunk");
                     for(size_t i=0;i<L;++i)if(i%4!=3&&!f.gpu_gdn[i])
                         throw std::runtime_error("DIRECT requires all GDN layers");
-                    f.direct=timed;
+                    f.direct=decay_mode||timed;
+                    if(decay_mode)std::cout<<"CACHE_DECAY4="<<int(timed)<<std::endl;
                 }
                 if(shadow_mode){
                     f.masks=&miss_masks;
@@ -1045,7 +1047,7 @@ int main(int argc,char** argv) {
             }
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
             if(direct_mode){
-                const auto n=timed?evaluated:0;
+                const auto n=f.direct?evaluated:0;
                 if(f.link.data()||f.link.gdn!=30*n||f.link.qsa!=10*n||f.link.moe!=40*n)
                     throw std::runtime_error("incomplete HC handoffs");
                 std::cout<<"HC_DIRECT enabled="<<int(f.direct)<<" gdn="<<f.link.gdn

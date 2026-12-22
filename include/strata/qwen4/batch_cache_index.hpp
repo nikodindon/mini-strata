@@ -13,7 +13,10 @@ namespace strata::qwen4 {
 // same initial slot count, then the smallest payloads use remaining bytes.
 class BatchCacheIndex {
     static constexpr unsigned empty=256;
+    bool decay;
     struct Layer {
+        unsigned tick=0;
+        std::array<uint16_t,256> score{};
         size_t base=0,bytes=0;
         std::list<unsigned> recent;
         std::array<std::list<unsigned>::iterator,256> slot;
@@ -27,7 +30,7 @@ public:
     BatchCacheIndex(const BatchCacheIndex&)=delete;
     BatchCacheIndex& operator=(const BatchCacheIndex&)=delete;
 
-    BatchCacheIndex(size_t budget,const std::array<size_t,40>& sizes){
+    BatchCacheIndex(size_t budget,const std::array<size_t,40>& sizes,bool decay4=false):decay(decay4){
         size_t round=0;
         for(auto n:sizes){
             if(!n||n>budget-round)throw std::invalid_argument("invalid layer payload");
@@ -59,6 +62,11 @@ public:
             if(id>=256||seen[id])throw std::invalid_argument("invalid batch ID");
             seen[id]=true;
         }
+        if(decay){
+            // Four visits per epoch. Each epoch adds at most 1024 per ID.
+            if(l.tick++%4==0)for(auto& x:l.score)x>>=1;
+            for(auto id:ids)l.score[id]+=256;
+        }
         ExpertSchedule plan;
         // Remove all hits from the victim list before reserving any miss.
         // List splices keep iterators valid and do not allocate new nodes.
@@ -75,7 +83,15 @@ public:
         // Insert in reverse to preserve router rank within the new entries.
         for(int j=7;j>=0;--j){
             if(plan.slots[j].hit)continue;
-            const auto it=std::prev(l.recent.end());
+            auto it=std::prev(l.recent.end());
+            if(decay&&l.owner[*it]!=empty){
+                // Empty slots are always at the back. Otherwise prefer the
+                // weakest score, breaking ties by oldest use then router rank.
+                for(auto k=it;k!=l.recent.begin();){
+                    --k;
+                    if(l.score[l.owner[*k]]<l.score[l.owner[*it]])it=k;
+                }
+            }
             auto& owner=l.owner[*it];
             if(owner!=empty){
                 l.present[owner]=false;
@@ -84,12 +100,16 @@ public:
             owner=ids[j];
             l.present[owner]=true;
             l.slot[owner]=it;
-            l.recent.splice(l.recent.begin(),l.recent,it);
+            if(decay)protected_slots.splice(protected_slots.end(),l.recent,it);
+            else l.recent.splice(l.recent.begin(),l.recent,it);
             plan.slots[j]={l.base+bytes*(*it),bytes,false};
             ++misses;
             miss_bytes+=bytes;
         }
-        l.recent.splice(l.recent.begin(),protected_slots);
+        if(decay){
+            for(int j=7;j>=0;--j)
+                l.recent.splice(l.recent.begin(),protected_slots,l.slot[ids[j]]);
+        }else l.recent.splice(l.recent.begin(),protected_slots);
         peak=used; // slots never change size and empty slots are consumed first
         return plan;
     }

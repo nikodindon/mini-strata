@@ -508,10 +508,10 @@ void CudaExpertCache::enable_overlap(bool grouped){
     p->queue->init();
     if(grouped)p->queue->grouped=std::make_unique<GroupedExperts>();
 }
-void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool early_shared){
+void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool early_shared,bool decay4){
     if(!p->queue||!p->queue->grouped||p->layers||p->batch_cache)
         throw std::runtime_error("batch cache requires fresh grouped MoE");
-    p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes);
+    p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes,decay4);
     p->early_shared=early_shared;
 }
 void CudaExpertCache::enable_moe_timing(){

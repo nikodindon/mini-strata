@@ -105,7 +105,7 @@ def direct_profile(field, active):
     return stage("hc_attention")+stage("gdn")+stage("qsa"), stage("hc_ffn")+stage("moe")
 
 
-def check_batch(run, counters, transfers, groups, shared_moves=None, direct=False):
+def check_batch(run, counters, transfers, groups, shared_moves=None, direct=False, decay=False):
     from qwen4_cache_replay import MIB, batch_replay, expected_counts, load, replay
     sizes, rows, _ = load(run / "native.f32.routes", 128, None)
     budget = counters[0][0]*MIB
@@ -113,23 +113,29 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     shared = shared_moves is not None
     control = candidate if shared else replay(rows, sizes, "global_lru", budget, 32)
     if shared:
+        if decay:
+            candidate = batch_replay(rows, sizes, budget, 32, decay=True)
         moved = candidate["miss_groups"]
         expected_moves = [moved]*5 if direct else [0,0,moved,moved,0]
+        if decay:
+            base = control["miss_groups"]
+            expected_moves = [base,base,moved,moved,base]
         require(moved > 0 and shared_moves == expected_moves, "wrong shared scheduling count")
     for i, counts in enumerate(counters):
         active = i in (2,3)
         expected = candidate if active else control
         require(counts == expected_counts(expected), f"pass {i}: cache replay mismatch")
         if active or shared:
-            require(transfers[i][1] == 0 and groups[i][0] == candidate["waves"],
+            require(transfers[i][1] == 0 and groups[i][0] == expected["waves"],
                     "batch fallback or wrong wave count")
-        ref = 2 if active and not shared else 0
+        ref = 2 if active and (decay or not shared) else 0
         require(transfers[i] == transfers[ref] and groups[i] == groups[ref],
                 "different schedules within a cache policy")
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False):
+    direct = direct or decay
     shared = shared or direct
     combined = [[], []]
     shared_moves = [] if shared else None
@@ -192,7 +198,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                 if shared:
                     field(f"EARLY_SHARED_ENABLED={int(direct or timed)}$")
                     if direct:
-                        values_pair = direct_profile(field, timed)
+                        if decay:
+                            field(f"CACHE_DECAY4={int(timed)}$")
+                        values_pair = direct_profile(field, decay or timed)
                         if i:
                             combined[int(timed)].append(values_pair)
                     shared_moves.append(int(field(r"SHARED_SCHEDULE calls=5120 before_wait=(\d+)$")))
@@ -213,7 +221,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if direct:
+                    if decay:
+                        label = "DECAY4" if timed else "DIRECT"
+                    elif direct:
                         label = "DIRECT" if timed else "SHARED"
                     elif shared:
                         label = "EARLY_SHARED" if timed else "BATCH"
@@ -236,7 +246,7 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
     if batch:
-        policies = check_batch(run, counters, overlap_stats, group_stats, shared_moves, direct)
+        policies = check_batch(run, counters, overlap_stats, group_stats, shared_moves, direct, decay)
     if overlap and not batch:
         require(len(overlap_stats) == (5 if grouped else 2) and len(set(overlap_stats)) == 1,
                 "different transfer schedules")
@@ -247,6 +257,17 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
     if batch:
         ma, mb = map(statistics.mean, moe_times)
         print("ORDERED_ROUTES=PASS CACHE_REPLAY=PASS passes=5")
+        if decay:
+            for policy in policies:
+                full = policy["full"]
+                print(f"CACHE policy={policy['policy']} hits={full['hits']} misses={full['misses']} "
+                      f"before_wait={policy['miss_groups']} waves={policy['waves']} "
+                      f"upload_mib_pos={full['upload_mib_pos']:.3f}")
+            saved = policies[0]["full"]["upload_mib_pos"] - policies[1]["full"]["upload_mib_pos"]
+            af, bf = [statistics.mean(pair[1] for pair in samples) for samples in combined]
+            print(f"DECAY_ABBA direct_pos_s={128/a:.4f} decay_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                  f"saved_mib_pos={saved:.3f} saved_ms_pos={(a-b)*1000/128:.5f} hc_moe_saved_ms_pos={af-bf:.5f}")
+            return
         if shared:
             from qwen4_cache_replay import print_prefetch
             full = policies[0]["full"]
@@ -312,4 +333,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay")

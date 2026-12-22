@@ -233,7 +233,7 @@ def print_prefetch(result):
               f"extra_mib_pos={stats['wasted_bytes']/MIB/positions:.3f}")
 
 
-def batch_replay(rows, sizes, budget, warm):
+def batch_replay(rows, sizes, budget, warm, decay=False):
     """Independent model of the fixed-slot, top-eight-aware CUDA cache."""
     count = min(EXPERTS, budget//sum(sizes.values()))
     if count < TOPK or not 0 <= warm < len(rows):
@@ -244,6 +244,7 @@ def batch_replay(rows, sizes, budget, warm):
         if count < EXPERTS and remaining >= sizes[layer]:
             capacity[layer] += 1
             remaining -= sizes[layer]
+    scores = [[0]*EXPERTS for _ in capacity] if decay else None
     recent = [[] for _ in capacity]
     evictions = waves = miss_groups = 0
     audit = PrefetchAudit() if warm else None
@@ -259,7 +260,16 @@ def batch_replay(rows, sizes, budget, warm):
             resident = [e for e in ids if e in old]
             missing = [e for e in ids if e not in old]
             combined = resident + missing + [e for e in old if e not in ids]
-            recent[i] = combined[:capacity[i]]
+            if decay:
+                if pos % 4 == 0:
+                    scores[i] = [v//2 for v in scores[i]]
+                for e in ids:
+                    scores[i][e] += 256
+                others = combined[TOPK:]
+                keep = set(sorted(others, key=lambda e: -scores[i][e])[:capacity[i]-TOPK])
+                recent[i] = ids + [e for e in others if e in keep]
+            else:
+                recent[i] = combined[:capacity[i]]
             evictions += len(combined)-len(recent[i])
             hits += len(resident)
             missed.append(len(missing)*sizes[i])
@@ -267,7 +277,7 @@ def batch_replay(rows, sizes, budget, warm):
             waves += bool(resident) + (len(missing)+1)//2
         results.append((hits,missed,evictions,0))
     used = sum(len(c)*sizes[i] for i,c in enumerate(recent))
-    result = rollup(results, sizes, "batch", budget, warm, 0, used, used)
+    result = rollup(results, sizes, "decay4" if decay else "batch", budget, warm, 0, used, used)
     result.update(waves=waves, slots=capacity, miss_groups=miss_groups,
                   prefetch={name:dict(stats) for name,stats in audit.stats.items()} if audit else {})
     return result

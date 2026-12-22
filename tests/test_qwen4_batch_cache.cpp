@@ -41,7 +41,7 @@ int main(int argc,char** argv){
         if(argc>1)input.seekg(start);
         std::mt19937 rng(75);
         size_t budget=mib<<20;
-        BatchCacheIndex cache(budget,sizes);
+        BatchCacheIndex cache(budget,sizes,argc>2);
         std::map<size_t,std::pair<unsigned,size_t>> contents;
         size_t waves=0;
         for(unsigned pos=0;pos<128;++pos)for(unsigned l=0;l<40;++l){
