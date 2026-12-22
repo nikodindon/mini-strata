@@ -6,6 +6,27 @@
 using namespace strata::qwen4::head_planes;
 
 int main(){
+    // HC down packs 256 activation blocks. HC up writes only eight,
+    // paired with four consecutive rows in each 32-lane weight tile.
+    for(int count:{8,256}){
+        std::array<bool,8*tile> written{};
+        for(int b=0;b<count;++b){
+            auto mark=[&](int k){
+                assert(!written.at(k));
+                written[k]=true;
+            };
+            for(int j=0;j<2;++j)mark(activation_scale(b)+j);
+            for(int j=0;j<32;++j)mark(activation_byte(b,j));
+        }
+        for(int b=0;b<(count==8?32:count);++b){
+            int t=count==8?0:b/32,l=count==8?b%8:b%32;
+            assert(written.at(t*tile+scale(l))&&written.at(t*tile+scale(l)+1));
+            for(int j=0;j<32;++j){
+                int k=t*tile+code(l,j/4)+j%4;
+                assert(written.at(k)&&k==activation_byte(b%count,j));
+            }
+        }
+    }
     std::mt19937 rng(75);
     for(int sample=0;sample<128;++sample){
         std::array<uint8_t,row> src{},packed{};

@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from qwen4_summarize_residual import planes_profile
+from qwen4_summarize_residual import hcplanes_profile, planes_profile
 
 
 class PlanesTest(unittest.TestCase):
@@ -18,6 +18,13 @@ class PlanesTest(unittest.TestCase):
             subprocess.run(["g++", "-std=c++17", "-I", ROOT/"include",
                             ROOT/"tests/test_qwen4_head_planes.cpp", "-o", exe], check=True)
             subprocess.run([exe], check=True)
+
+    def test_hc_setup(self):
+        self.assertEqual(hcplanes_profile(lambda _: ("160","8.5"), True),8.5)
+        self.assertEqual(hcplanes_profile(lambda _: ("0","0"), False),0)
+        for args in [("159","7"), ("160","nan"), ("160","0"), ("0","0")]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                hcplanes_profile(lambda _: args, True)
 
     def test_setup(self):
         def read(active, flag, setup, ms="5"):

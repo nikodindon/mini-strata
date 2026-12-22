@@ -53,6 +53,7 @@ class CudaHcBank {
 public:
     explicit CudaHcBank(const std::vector<CudaHcWeights>&,float eps);
     ~CudaHcBank();
+    void enable_planes();
     CudaHcBank(const CudaHcBank&)=delete;
     CudaHcBank& operator=(const CudaHcBank&)=delete;
     // Borrow 2048 activations + 4 injection logits until the next HC step.

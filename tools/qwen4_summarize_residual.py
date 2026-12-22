@@ -103,6 +103,14 @@ def planes_profile(field, active):
     return ms, setup
 
 
+def hcplanes_profile(field, active):
+    count, elapsed = field(r"HC_PLANES matrices=(\d+) setup_ms=(\S+)$")
+    setup = float(elapsed)
+    require(int(count) == (160 if active else 0) and math.isfinite(setup) and
+            (setup > 0 if active else setup == 0), "invalid HC setup")
+    return setup
+
+
 def direct_profile(field, active):
     counts = tuple(map(int, field(r"HC_DIRECT enabled=([01]) gdn=(\d+) qsa=(\d+) moe=(\d+)$")))
     require(counts == ((1,3840,1280,5120) if active else (0,0,0,0)), "invalid HC handoff counts")
@@ -144,7 +152,9 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False):
+    planes = planes or hcplanes
+    hc_setup = []
     direct = direct or decay or planes
     heads = [[], []]
     shared = shared or direct
@@ -211,7 +221,11 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     if direct:
                         if planes:
                             field("CACHE_DECAY4=1$")
-                            head = planes_profile(field, timed)
+                            head = planes_profile(field, hcplanes or timed)
+                            if hcplanes:
+                                elapsed = hcplanes_profile(field, timed)
+                                if timed:
+                                    hc_setup.append(elapsed)
                             if i:
                                 heads[int(timed)].append(head)
                         elif decay:
@@ -237,7 +251,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if planes:
+                    if hcplanes:
+                        label = "HCPLANES" if timed else "PLANES"
+                    elif planes:
                         label = "PLANES" if timed else "DECAY4"
                     elif decay:
                         label = "DECAY4" if timed else "DIRECT"
@@ -275,6 +291,17 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
     if batch:
         ma, mb = map(statistics.mean, moe_times)
         print("ORDERED_ROUTES=PASS CACHE_REPLAY=PASS passes=5")
+        if hcplanes:
+            (aa, af), (ba, bf) = [tuple(map(statistics.mean,zip(*samples))) for samples in combined]
+            (ha, sa), (hb, sb) = [tuple(map(statistics.mean,zip(*samples))) for samples in heads]
+            setup = statistics.mean(hc_setup)
+            cache = policies[0]["full"]
+            print(f"HCPLANES_CHECK matrices=160 decay4_hits={cache['hits']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
+            print(f"HCPLANES_ABBA planes_pos_s={128/a:.4f} hcplanes_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                  f"attn_saved_ms_pos={aa-ba:.5f} moe_saved_ms_pos={af-bf:.5f} saved_ms_pos={(a-b)*1000/128:.5f} "
+                  f"logits_a_ms_pos={ha:.5f} logits_b_ms_pos={hb:.5f} hc_setup_ms={setup:.4f} "
+                  f"gain_with_setup_pct={((a+sa/1000)/(b+(sb+setup)/1000)-1)*100:.2f}")
+            return
         if planes:
             (ha, _), (hb, setup) = [tuple(map(statistics.mean,zip(*samples))) for samples in heads]
             cache = policies[0]["full"]
@@ -359,4 +386,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes")

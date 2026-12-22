@@ -2,6 +2,7 @@
 // Shared, correctness-first CUDA kernels from the qualified SM75 probes.
 // No GGML runtime dependency. Activation type IDs: Q8_0=8, Q8_K=15.
 #include "gated_delta.hpp"
+#include "head_planes.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -162,8 +163,9 @@ static void check_scale_conversion(){
 // Q8_0: unsigned scale and signed code. Q8_K: scale sign follows
 // the signed extremum, with first-index tie breaking, and 16 block sums.
 // Exact CPU compatibility is measured, not assumed.
-template<int N>
+template<int N,bool Planes=false>
 __global__ void pack_q8(const float* x,uint8_t* dst){
+    static_assert(!Planes||N==32);
     const int j=threadIdx.x;
     const float v=x[blockIdx.x*N+j];
     __shared__ float vals[N];
@@ -188,7 +190,8 @@ __global__ void pack_q8(const float* x,uint8_t* dst){
             d=__fdiv_rn(fabsf(m),127.f);
             inv=m==0?0:__fdiv_rn(127.f,fabsf(m));
             // Q8_0 stride 34 and cudaMalloc base are both 2-byte aligned.
-            *reinterpret_cast<uint16_t*>(p)=scale_fp16_rne(d);
+            auto* scale_dst=Planes?dst+head_planes::activation_scale(blockIdx.x):p;
+            *reinterpret_cast<uint16_t*>(scale_dst)=scale_fp16_rne(d);
         }else{
             inv=m==0?0:__fdiv_rn(-127.f,m);
             d=m==0?0:__fdiv_rn(1.f,inv);
@@ -199,7 +202,8 @@ __global__ void pack_q8(const float* x,uint8_t* dst){
     const int r=__float2int_rn(__fmul_rn(v,inv));
     const int q=r<-128?-128:r>127?127:r;
     codes[j]=q;
-    p[(N==32?2:4)+j]=uint8_t(q);
+    if constexpr(Planes)dst[head_planes::activation_byte(blockIdx.x,j)]=uint8_t(q);
+    else p[(N==32?2:4)+j]=uint8_t(q);
     if constexpr(N==256){
         __syncthreads();
         if(j<16){

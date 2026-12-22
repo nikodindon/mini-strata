@@ -161,6 +161,7 @@ __global__ void transpose(uint8_t* data,int tiles){
     #pragma unroll
     for(int j=0;j<words;++j)*reinterpret_cast<unsigned*>(dst+code(lane,j))=q[j];
 }
+template<int Tiles>
 __global__ void project(const uint8_t* __restrict__ w,const uint8_t* __restrict__ x,
                         float* out,int rows){
     const int r=(blockIdx.x*blockDim.x+threadIdx.x)/32;
@@ -168,8 +169,8 @@ __global__ void project(const uint8_t* __restrict__ w,const uint8_t* __restrict_
     const int lane=threadIdx.x&31;
     float sum=0;
     #pragma unroll
-    for(int t=0;t<2;++t){
-        const auto* p=w+size_t(r)*row+t*tile;
+    for(int t=0;t<Tiles;++t){
+        const auto* p=w+(size_t(r)*Tiles+t)*tile;
         const auto* a=x+t*tile;
         int dot=0;
         #pragma unroll
@@ -181,6 +182,23 @@ __global__ void project(const uint8_t* __restrict__ w,const uint8_t* __restrict_
     }
     for(int delta=16;delta;delta/=2)sum+=__shfl_down_sync(0xffffffffu,sum,delta);
     if(lane==0)out[r]=sum;
+}
+// Four consecutive 256-wide rows per warp. Each group consumes the
+// same eight activation blocks, with the original reduction order.
+__global__ void project_up(const uint8_t* w,const uint8_t* x,float* out){
+    const int tid=blockIdx.x*blockDim.x+threadIdx.x;
+    const int lane=tid&31, sub=lane&7;
+    const auto* p=w+(tid/32)*tile;
+    int dot=0;
+    #pragma unroll
+    for(int j=0;j<words;++j){
+        dot=__dp4a(*reinterpret_cast<const int*>(p+code(lane,j)),
+                    *reinterpret_cast<const int*>(x+code(sub,j)),dot);
+    }
+    float sum=0;
+    sum+=(f16(p+scale(lane))*f16(x+scale(sub)))*dot;
+    for(int delta=4;delta;delta/=2)sum+=__shfl_down_sync(0xffffffffu,sum,delta,8);
+    if(sub==0)out[tid/8]=sum;
 }
 }
 struct CudaHeadProjection::Impl {
@@ -223,7 +241,7 @@ std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
         launch_pack(8,p->dx.p,N,p->scratch.p);
         head_planes::transpose<<<1,64>>>(p->scratch.p,2);
         check(cudaGetLastError());
-        head_planes::project<<<(Impl::V+3)/4,128>>>(p->matrix.data,p->scratch.p,p->dy.p,Impl::V);
+        head_planes::project<2><<<(Impl::V+3)/4,128>>>(p->matrix.data,p->scratch.p,p->dy.p,Impl::V);
         check(cudaGetLastError());
     }else p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
     return read(p->dy.p,Impl::V);
@@ -280,6 +298,7 @@ struct Mixer {
 };
 }
 struct CudaHcBank::Impl {
+    bool planes=false;
     using M=hc_cuda_detail::Mixer;
     Device<uint8_t> arena;
     std::vector<std::unique_ptr<M>> mixers;
@@ -320,6 +339,20 @@ struct CudaHcBank::Impl {
 };
 CudaHcBank::CudaHcBank(const std::vector<CudaHcWeights>& w,float eps):p(std::make_unique<Impl>(w,eps)){}
 CudaHcBank::~CudaHcBank()=default;
+void CudaHcBank::enable_planes(){
+    using namespace hc_cuda_detail;
+    static_assert(HC_C==8192&&HC_R==256&&HC_D==260);
+    if(p->planes)throw std::logic_error("HC already packed");
+    for(auto& m:p->mixers){
+        for(auto* mat:{&m->down,&m->up}){
+            const int tiles=int(mat->stride*mat->out/head_planes::tile);
+            head_planes::transpose<<<(tiles+3)/4,128>>>(mat->data,tiles);
+            check(cudaGetLastError());
+        }
+    }
+    check(cudaStreamSynchronize(0));
+    p->planes=true;
+}
 std::vector<float> CudaHcBank::step(size_t mixer,const std::vector<float>& residual){
     return read(step_device(mixer,residual),hc_cuda_detail::HC_N+4);
 }
@@ -330,10 +363,20 @@ float* CudaHcBank::step_device(size_t mixer,const std::vector<float>& residual){
     upload(d.dx,residual);
     norm<<<4,256>>>(d.dx.p,m.gamma,d.eps,d.normed.p);
     check(cudaGetLastError());
-    m.down.run(d.normed.p,d.scratch.p,d.projected.p);
+    if(d.planes){
+        pack_q8<32,true><<<HC_C/32,32>>>(d.normed.p,d.scratch.p);
+        check(cudaGetLastError());
+        head_planes::project<8><<<HC_D/4,128>>>(m.down.data,d.scratch.p,d.projected.p,HC_D);
+        check(cudaGetLastError());
+    }else m.down.run(d.normed.p,d.scratch.p,d.projected.p);
     prepare<<<1,HC_R>>>(d.projected.p,d.low.p,d.result.p);
     check(cudaGetLastError());
-    m.up.run(d.low.p,d.scratch.p,d.gate.p);
+    if(d.planes){
+        pack_q8<32,true><<<HC_R/32,32>>>(d.low.p,d.scratch.p);
+        check(cudaGetLastError());
+        head_planes::project_up<<<HC_C/16,128>>>(m.up.data,d.scratch.p,d.gate.p);
+        check(cudaGetLastError());
+    }else m.up.run(d.low.p,d.scratch.p,d.gate.p);
     reduce<<<HC_N/256,256>>>(d.normed.p,d.gate.p,d.result.p);
     check(cudaGetLastError());
     return d.result.p;
