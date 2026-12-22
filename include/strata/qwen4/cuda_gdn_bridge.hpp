@@ -1,6 +1,7 @@
 #pragma once
 // Diagnostic GPU GDN boundary. No CUDA or GGML headers in the public interface.
 #include "gated_delta.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,7 +24,8 @@ public:
     ~CudaGdnLayer();
     CudaGdnLayer(const CudaGdnLayer&)=delete;
     CudaGdnLayer& operator=(const CudaGdnLayer&)=delete;
-    CudaGdnResult step(const std::vector<float>& input, bool trace, float* hc=nullptr);
+    CudaGdnResult step(const std::vector<float>& input, bool trace, float* hc=nullptr,
+                       std::array<unsigned,3>* packed_calls=nullptr);
     // Separate CUDA projections with CPU state between them.
     CudaGdnResult project_input(const std::vector<float>& input);
     std::vector<float> project_output(const std::vector<float>& gated);

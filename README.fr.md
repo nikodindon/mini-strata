@@ -6,9 +6,9 @@
 
 **Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA rejoue actuellement 128 positions imposées. Son débit exclut l’écriture des sorties et le choix du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
 
-## Expérience en cours · V7.9
+## Expérience en cours · V7.10
 
-[Tester les 120 projections Q8_0 des experts partagés](docs/QWEN4_SHARED_PLANES.md) avec le mode facultatif `sharedplanes`. Les deux variantes conservent les [hyper-connexions V7.8](docs/QWEN4_HC_PLANES.md).
+[Décoder les poids GDN Q4_K, Q5_K et Q6_K par groupes de quatre](docs/QWEN4_KPACK.md) avec le mode facultatif `kpack`. Les deux variantes conservent les [experts partagés V7.9](docs/QWEN4_SHARED_PLANES.md).
 
 [Ancien guide Ornith](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.fr.md) pour le modèle et le serveur précédents.
 

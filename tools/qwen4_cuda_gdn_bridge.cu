@@ -40,10 +40,19 @@ struct Matrix {
         checked_bytes(m,i,o);
         check(cudaMemcpy(data,m.data,m.bytes,cudaMemcpyHostToDevice));
     }
-    void run(const float* x,uint8_t* scratch,float* y)const{
+    void run(const float* x,uint8_t* scratch,float* y,std::array<unsigned,3>* calls=nullptr)const{
         const uint8_t* a=reinterpret_cast<const uint8_t*>(x);
         if(at){launch_pack(at,x,in,scratch);a=scratch;}
-        launch(type,data,a,in,out,stride,y);
+        if(calls&&type>=12&&type<=14){
+            int blocks=(out+3)/4;
+            switch(type){
+                case 12:dense_dot<12,true><<<blocks,128>>>(data,a,in,out,stride,y);break;
+                case 13:dense_dot<13,true><<<blocks,128>>>(data,a,in,out,stride,y);break;
+                case 14:dense_dot<14,true><<<blocks,128>>>(data,a,in,out,stride,y);break;
+            }
+            check(cudaGetLastError());
+            ++(*calls)[type-12];
+        }else launch(type,data,a,in,out,stride,y);
     }
 };
 void upload(Device<float>& d,const std::vector<float>& v){
@@ -93,17 +102,17 @@ struct CudaGdnLayer::Impl {
 CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only,bool projections_only)
     :p(std::make_unique<Impl>(w,q,b,o,state_only,projections_only)){}
 CudaGdnLayer::~CudaGdnLayer()=default;
-CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace,float* hc){
+CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace,float* hc,std::array<unsigned,3>* calls){
     if(hc?(!x.empty()||trace):x.size()!=N)throw std::runtime_error("invalid GPU GDN input");
     auto& d=*p;
     if(d.projections_only||!d.qkvz||!d.ba||!d.out)throw std::runtime_error("full GPU GDN invoked in split mode");
     if(!hc)upload(d.dx,x);
     const float* input=hc?hc:d.dx.p;
     float* output=hc?hc:d.dy.p;
-    d.qkvz->run(input,d.scratch.p,d.projected.p);
+    d.qkvz->run(input,d.scratch.p,d.projected.p,calls);
     d.ba->run(input,d.scratch.p,d.projected.p+W::C+W::V);
     d.run_state();
-    d.out->run(d.recurrent.p+W::V,d.scratch.p,output);
+    d.out->run(d.recurrent.p+W::V,d.scratch.p,output,calls);
     CudaGdnResult r;
     r.output=read(output,hc?N+4:N);
     if(trace){

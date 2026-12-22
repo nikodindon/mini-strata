@@ -3,6 +3,7 @@
 // No GGML runtime dependency. Activation type IDs: Q8_0=8, Q8_K=15.
 #include "gated_delta.hpp"
 #include "head_planes.hpp"
+#include "kpack.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -221,7 +222,7 @@ static void launch_pack(uint32_t at,const float* x,int in,uint8_t* p){
 // One warp per output row. Each lane handles eight K-block elements
 // with constant sub-block scale, or a full Q8_0 block. DP4A uses signed
 // bytes for both operands (Q4/Q5 codes are nonnegative and fit in int8).
-template<int TYPE>
+template<int TYPE,bool Packed=false>
 __global__ void dense_dot(const uint8_t* weights,const uint8_t* activation,
                           int width,int rows,size_t stride,float* out) {
     const int lane=threadIdx.x&31;
@@ -248,7 +249,8 @@ __global__ void dense_dot(const uint8_t* weights,const uint8_t* activation,
             int dot=0,asum=0;
             for(int k=0;k<8;k+=4){
                 unsigned qpack=0;
-                for(int j=0;j<4;++j){
+                if constexpr(Packed)qpack=kpack::unpack<TYPE>(p,i+k);
+                else for(int j=0;j<4;++j){
                     int t=i+k+j,v;
                     if constexpr(TYPE==14){
                         const int h=t/128,q=(t%128)/32,l=t%32;
@@ -264,7 +266,7 @@ __global__ void dense_dot(const uint8_t* weights,const uint8_t* activation,
                     }
                     qpack|=(unsigned(v)&255u)<<(8*j);
                 }
-                const int ap=int(u32(a+4+i+k));
+                const int ap=int(Packed?kpack::load<false>(a+4+i+k):u32(a+4+i+k));
                 dot=__dp4a(int(qpack),ap,dot);
                 if constexpr(TYPE!=14)asum=__dp4a(0x01010101,ap,asum);
             }

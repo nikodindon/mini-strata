@@ -112,6 +112,17 @@ def hcplanes_profile(field, active, shared=False):
     return setup
 
 
+def kpack_profile(field, log, active):
+    mats = re.findall(r"^CUDA_GDN_MATRIX blk\.(\d+)\.(attn_qkv_gate|ssm_out)\.weight type=(\d+)$", log, re.M)
+    keys = {(str(l), name) for l in range(40) if l%4 != 3 for name in ("attn_qkv_gate","ssm_out")}
+    require(len(mats) == 60 and {(l,n) for l,n,_ in mats} == keys, "invalid GDN inventory")
+    counts = tuple(sum(int(t)==kind for _,_,t in mats) for kind in (12,13,14))
+    require(sum(counts)>0, "no compatible GDN matrices")
+    calls = tuple(map(int, field(r"GDN_KPACK enabled=([01]) q4=(\d+) q5=(\d+) q6=(\d+)$")))
+    require(calls == (int(active), *(128*n*int(active) for n in counts)), "wrong GDN packed calls")
+    return sorted(mats), counts
+
+
 def direct_profile(field, active):
     counts = tuple(map(int, field(r"HC_DIRECT enabled=([01]) gdn=(\d+) qsa=(\d+) moe=(\d+)$")))
     require(counts == ((1,3840,1280,5120) if active else (0,0,0,0)), "invalid HC handoff counts")
@@ -153,7 +164,10 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False, kpack=False):
+    sharedplanes = sharedplanes or kpack
+    inventory = None
+    gdn_ms = [[], []]
     hcplanes = hcplanes or sharedplanes
     shared_setup = []
     planes = planes or hcplanes
@@ -228,8 +242,16 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                             if hcplanes:
                                 elapsed = hcplanes_profile(field, sharedplanes or timed)
                                 if sharedplanes:
-                                    extra = hcplanes_profile(field, timed, shared=True)
-                                    if timed:
+                                    extra = hcplanes_profile(field, kpack or timed, shared=True)
+                                    if kpack:
+                                        mats, counts = kpack_profile(field, log, timed)
+                                        if inventory is None:
+                                            inventory = mats
+                                        require(mats == inventory, "changed GDN inventory")
+                                        elapsed += extra
+                                        if i:
+                                            gdn_ms[int(timed)].append(float(field(r"PROFILE stage=gdn seconds=\S+ ms_per_token=(\S+) ")))
+                                    elif timed:
                                         shared_setup.append(extra)
                                     head = (head[0],head[1]+elapsed)
                                 elif timed:
@@ -259,7 +281,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if sharedplanes:
+                    if kpack:
+                        label = "KPACK" if timed else "SHAREDPLANES"
+                    elif sharedplanes:
                         label = "SHAREDPLANES" if timed else "HCPLANES"
                     elif hcplanes:
                         label = "HCPLANES" if timed else "PLANES"
@@ -304,8 +328,16 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
         if hcplanes:
             (aa, af), (ba, bf) = [tuple(map(statistics.mean,zip(*samples))) for samples in combined]
             (ha, sa), (hb, sb) = [tuple(map(statistics.mean,zip(*samples))) for samples in heads]
-            setup = statistics.mean(shared_setup if sharedplanes else hc_setup)
             cache = policies[0]["full"]
+            if kpack:
+                ga, gb = map(statistics.mean,gdn_ms)
+                print(f"KPACK_CHECK q4={counts[0]} q5={counts[1]} q6={counts[2]} calls={128*sum(counts)} "
+                      f"decay4_hits={cache['hits']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
+                print(f"KPACK_ABBA sharedplanes_pos_s={128/a:.4f} kpack_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                      f"gdn_a_ms_pos={ga:.5f} gdn_b_ms_pos={gb:.5f} attn_saved_ms_pos={aa-ba:.5f} "
+                      f"saved_ms_pos={(a-b)*1000/128:.5f} gain_with_setup_pct={((a+sa/1000)/(b+sb/1000)-1)*100:.2f}")
+                return
+            setup = statistics.mean(shared_setup if sharedplanes else hc_setup)
             tag, matrices, base, test, stage = (
                 ("SHAREDPLANES",120,"hcplanes","sharedplanes","shared") if sharedplanes else
                 ("HCPLANES",160,"planes","hcplanes","hc"))
@@ -399,4 +431,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes", kpack=mode == "kpack")

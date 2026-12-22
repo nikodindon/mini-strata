@@ -354,7 +354,8 @@ struct Forward {
     bool gpu_state_only=false,gpu_projections_only=false;
     std::unique_ptr<CudaHeadProjection> gpu_head;
     std::unique_ptr<CudaHcBank> gpu_hc;
-    bool direct=false;
+    bool direct=false,packed_gdn=false;
+    std::array<unsigned,3> packed_calls{};
     HcHandoff link;
     std::unique_ptr<CudaQsaBank> gpu_qsa;
 #endif
@@ -555,7 +556,7 @@ struct Forward {
                 out=proj("ssm_out.weight",G::V,N,gated);
                 dump.put(pos,"linear_attn_out"+suffix,out);
             } else if(gpu_gdn[i]&&!gpu_projections_only){
-                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled(),link.data());
+                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled(),link.data(),packed_gdn?&packed_calls:nullptr);
                 if(direct)link.finish(2*i,r.output,att.inject);
                 dump.put(pos,"linear_attn_qkvz"+suffix,r.qkvz);
                 dump.put(pos,"beta_alpha"+suffix,r.ba);
@@ -891,7 +892,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool sharedplanes=mode&&std::string(mode)=="SHAREDPLANES";
+        const bool kpack_mode=mode&&std::string(mode)=="KPACK";
+        const bool sharedplanes=kpack_mode||(mode&&std::string(mode)=="SHAREDPLANES");
         const bool hcplanes=sharedplanes||(mode&&std::string(mode)=="HCPLANES");
         const bool planes_mode=hcplanes||(mode&&std::string(mode)=="PLANES");
         const bool decay_mode=planes_mode||(mode&&std::string(mode)=="DECAY");
@@ -913,7 +915,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -986,9 +988,10 @@ int main(int argc,char** argv) {
                             std::cout<<"HC_PLANES matrices="<<((sharedplanes||timed)?160:0)<<" setup_ms="<<((sharedplanes||timed)?ms:0)<<std::endl;
                             if(sharedplanes){
                                 start=std::chrono::steady_clock::now();
-                                if(timed)f.gpu_experts->enable_shared_planes();
+                                if(kpack_mode||timed)f.gpu_experts->enable_shared_planes();
                                 ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-                                std::cout<<"SHARED_PLANES matrices="<<(timed?120:0)<<" setup_ms="<<(timed?ms:0)<<std::endl;
+                                std::cout<<"SHARED_PLANES matrices="<<((kpack_mode||timed)?120:0)<<" setup_ms="<<((kpack_mode||timed)?ms:0)<<std::endl;
+                                f.packed_gdn=kpack_mode&&timed;
                             }
                         }
                     }
@@ -1072,6 +1075,8 @@ int main(int argc,char** argv) {
                 const auto n=f.direct?evaluated:0;
                 if(f.link.data()||f.link.gdn!=30*n||f.link.qsa!=10*n||f.link.moe!=40*n)
                     throw std::runtime_error("incomplete HC handoffs");
+                if(kpack_mode)std::cout<<"GDN_KPACK enabled="<<int(f.packed_gdn)
+                    <<" q4="<<f.packed_calls[0]<<" q5="<<f.packed_calls[1]<<" q6="<<f.packed_calls[2]<<std::endl;
                 std::cout<<"HC_DIRECT enabled="<<int(f.direct)<<" gdn="<<f.link.gdn
                          <<" qsa="<<f.link.qsa<<" moe="<<f.link.moe<<std::endl;
             }
