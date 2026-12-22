@@ -23,7 +23,7 @@ public:
     ~CudaGdnLayer();
     CudaGdnLayer(const CudaGdnLayer&)=delete;
     CudaGdnLayer& operator=(const CudaGdnLayer&)=delete;
-    CudaGdnResult step(const std::vector<float>& input, bool trace);
+    CudaGdnResult step(const std::vector<float>& input, bool trace, float* hc=nullptr);
     // Separate CUDA projections with CPU state between them.
     CudaGdnResult project_input(const std::vector<float>& input);
     std::vector<float> project_output(const std::vector<float>& gated);
@@ -54,6 +54,9 @@ public:
     ~CudaHcBank();
     CudaHcBank(const CudaHcBank&)=delete;
     CudaHcBank& operator=(const CudaHcBank&)=delete;
+    // Borrow 2048 activations + 4 injection logits until the next HC step.
+    // The consumer replaces only the first 2048 values on the same stream.
+    float* step_device(size_t mixer,const std::vector<float>& residual);
     // Returns 2048 mixed activations followed by four injection logits.
     std::vector<float> step(size_t mixer,const std::vector<float>& residual);
 };
@@ -74,7 +77,7 @@ public:
     ~CudaQsaBank();
     CudaQsaBank(const CudaQsaBank&)=delete;
     CudaQsaBank& operator=(const CudaQsaBank&)=delete;
-    CudaQsaResult step(size_t layer,size_t pos,const std::vector<float>& input,bool trace);
+    CudaQsaResult step(size_t layer,size_t pos,const std::vector<float>& input,bool trace,float* hc=nullptr);
 };
 void cuda_gdn_initialize();
 void cuda_gdn_report_memory();

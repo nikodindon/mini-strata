@@ -40,7 +40,7 @@ public:
     void enable_resident_moe(const std::vector<CudaResidentMoeWeights>& weights,bool parallel=false);
     // The host needs only selected IDs to resolve its immutable expert weights.
     // The routing weights and input stay on the GPU until finish().
-    CudaResidentMoeRoute route(unsigned layer,const std::vector<float>& input,float scale,float eps);
+    CudaResidentMoeRoute route(unsigned layer,const std::vector<float>& input,float scale,float eps,float* hc=nullptr);
     std::vector<float> finish(unsigned layer,const std::vector<CudaExpertView>& experts,
                               float clamp,float shared_clamp);
     void enable_moe_timing();

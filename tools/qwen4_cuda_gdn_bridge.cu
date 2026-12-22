@@ -92,17 +92,19 @@ struct CudaGdnLayer::Impl {
 CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only,bool projections_only)
     :p(std::make_unique<Impl>(w,q,b,o,state_only,projections_only)){}
 CudaGdnLayer::~CudaGdnLayer()=default;
-CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace){
-    if(x.size()!=N)throw std::runtime_error("invalid GPU GDN input");
+CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace,float* hc){
+    if(hc?(!x.empty()||trace):x.size()!=N)throw std::runtime_error("invalid GPU GDN input");
     auto& d=*p;
     if(d.projections_only||!d.qkvz||!d.ba||!d.out)throw std::runtime_error("full GPU GDN invoked in split mode");
-    upload(d.dx,x);
-    d.qkvz->run(d.dx.p,d.scratch.p,d.projected.p);
-    d.ba->run(d.dx.p,d.scratch.p,d.projected.p+W::C+W::V);
+    if(!hc)upload(d.dx,x);
+    const float* input=hc?hc:d.dx.p;
+    float* output=hc?hc:d.dy.p;
+    d.qkvz->run(input,d.scratch.p,d.projected.p);
+    d.ba->run(input,d.scratch.p,d.projected.p+W::C+W::V);
     d.run_state();
-    d.out->run(d.recurrent.p+W::V,d.scratch.p,d.dy.p);
+    d.out->run(d.recurrent.p+W::V,d.scratch.p,output);
     CudaGdnResult r;
-    r.output=read(d.dy.p,N);
+    r.output=read(output,hc?N+4:N);
     if(trace){
         r.qkvz=read(d.projected.p,W::C+W::V);
         r.ba=read(d.projected.p+W::C+W::V,2*W::HV);
@@ -206,6 +208,9 @@ __global__ void reduce(const float* normed,const float* gate,float* result){
         sum=__fadd_rn(sum,__fmul_rn(normed[i],sigmoid_device(gate[i])));
     }
     result[j]=sum*0.25f;
+    // Preserve the host finite check even when the mixed vector stays on
+    // device. prepare has completed. Poison the returned tail on error.
+    if(!isfinite(sum))atomicExch(result+HC_N,__int_as_float(0x7fc00000));
 }
 struct Mixer {
     Matrix down,up;
@@ -259,6 +264,9 @@ struct CudaHcBank::Impl {
 CudaHcBank::CudaHcBank(const std::vector<CudaHcWeights>& w,float eps):p(std::make_unique<Impl>(w,eps)){}
 CudaHcBank::~CudaHcBank()=default;
 std::vector<float> CudaHcBank::step(size_t mixer,const std::vector<float>& residual){
+    return read(step_device(mixer,residual),hc_cuda_detail::HC_N+4);
+}
+float* CudaHcBank::step_device(size_t mixer,const std::vector<float>& residual){
     using namespace hc_cuda_detail;
     if(mixer>=p->mixers.size()||residual.size()!=HC_C)throw std::runtime_error("invalid GPU HC input");
     auto& d=*p;const auto& m=*d.mixers[mixer];
@@ -271,7 +279,7 @@ std::vector<float> CudaHcBank::step(size_t mixer,const std::vector<float>& resid
     m.up.run(d.low.p,d.scratch.p,d.gate.p);
     reduce<<<HC_N/256,256>>>(d.normed.p,d.gate.p,d.result.p);
     check(cudaGetLastError());
-    return read(d.result.p,HC_N+4);
+    return d.result.p;
 }
 namespace qsa_cuda_detail {
 constexpr int NQ=2048,D=256,HQ=16,HK=2,CAP=128,LAYERS=10;
@@ -379,21 +387,23 @@ struct CudaQsaBank::Impl {
 CudaQsaBank::CudaQsaBank(const std::vector<CudaQsaWeights>& w,float eps,float base,float scale)
     :p(std::make_unique<Impl>(w,eps,base,scale)){}
 CudaQsaBank::~CudaQsaBank()=default;
-CudaQsaResult CudaQsaBank::step(size_t l,size_t pos,const std::vector<float>& x,bool trace){
+CudaQsaResult CudaQsaBank::step(size_t l,size_t pos,const std::vector<float>& x,bool trace,float* hc){
     using namespace qsa_cuda_detail;
     auto& d=*p;
-    if(l>=d.layers.size()||pos>=CAP||x.size()!=NQ||d.layers[l]->used!=pos)
+    if(l>=d.layers.size()||pos>=CAP||(hc?(!x.empty()||trace):x.size()!=NQ)||d.layers[l]->used!=pos)
         throw std::runtime_error("invalid CUDA QSA position or input");
     auto& m=*d.layers[l];float* k=d.keys.p+l*CAP*KV;float* v=d.values.p+l*CAP*KV;
-    upload(d.dx,x);
-    m.q.run(d.dx.p,d.scratch.p,d.qgate.p);
-    m.k.run(d.dx.p,d.scratch.p,d.rawk.p);
-    m.v.run(d.dx.p,d.scratch.p,v+pos*KV);
+    if(!hc)upload(d.dx,x);
+    const float* input=hc?hc:d.dx.p;
+    float* output=hc?hc:d.dy.p;
+    m.q.run(input,d.scratch.p,d.qgate.p);
+    m.k.run(input,d.scratch.p,d.rawk.p);
+    m.v.run(input,d.scratch.p,v+pos*KV);
     norm_rope<<<HK,D>>>(d.rawk.p,m.kn,k+pos*KV,D,pos,d.eps,d.base);check(cudaGetLastError());
     norm_rope<<<HQ,D>>>(d.qgate.p,m.qn,d.q.p,2*D,pos,d.eps,d.base);check(cudaGetLastError());
     attention<<<HQ,D>>>(d.q.p,d.qgate.p,k,v,pos+1,d.scale,d.pre.p,d.gated.p);check(cudaGetLastError());
-    m.out.run(d.gated.p,d.scratch.p,d.dy.p);
-    CudaQsaResult r;r.output=read(d.dy.p,NQ);
+    m.out.run(d.gated.p,d.scratch.p,output);
+    CudaQsaResult r;r.output=read(output,hc?NQ+4:NQ);
     if(trace){r.q=read(d.q.p,Q);r.pregate=read(d.pre.p,Q);r.gated=read(d.gated.p,Q);}
     ++m.used;return r;
 }

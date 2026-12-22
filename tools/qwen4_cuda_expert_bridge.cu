@@ -319,6 +319,9 @@ struct CudaExpertCache::Impl {
         launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
         launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
     }
+    // Non-owning pointer valid between route and the blocking finish read.
+    float* hc_input=nullptr;
+    float* activations() const {return hc_input?hc_input:input.p;}
     bool early_shared=false;
     uint64_t shared_calls=0,shared_before_wait=0;
     void run_shared(unsigned layer,float shared_clamp){
@@ -326,20 +329,20 @@ struct CudaExpertCache::Impl {
         auto& a=*this;
         auto& d=*resident;
         const auto& w=d.layers[layer];
-        launch_pack(8,a.input.p,N,d.q8_input.p);
+        launch_pack(8,a.activations(),N,d.q8_input.p);
         launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
         launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
         swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,shared_clamp);check(cudaGetLastError());
         launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
         launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
-        launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.input.p),N,1,N*4,d.sg.p);
+        launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.activations()),N,1,N*4,d.sg.p);
         if(batch_cache)++shared_calls;
     }
     bool run_overlap(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp,float shared_clamp){
         using namespace expert_cuda_detail;
         // finish() ends with a blocking result read. Every previous layer's
         // readers and their upload dependencies have therefore retired.
-        launch_pack(15,input.p,N,packed_input.p);
+        launch_pack(15,activations(),N,packed_input.p);
         ExpertSchedule plan;
         std::array<unsigned,K> selected{};
         size_t payload=0;
@@ -515,17 +518,18 @@ void CudaExpertCache::enable_moe_timing(){
     if(!p->resident||p->layers||p->timing||p->queue)throw std::runtime_error("expected a fresh resident MoE");
     p->timing=std::make_unique<expert_cuda_detail::MoeTiming>();
 }
-CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<float>& x,float scale,float eps){
+CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<float>& x,float scale,float eps,float* hc){
     using namespace expert_cuda_detail;
     auto& a=*p;
-    if(!a.resident||layer>=40||x.size()!=N||!std::isfinite(scale)||scale<0||!std::isfinite(eps)||eps<0)
+    if(!a.resident||layer>=40||(hc?(!x.empty()||!a.batch_cache):x.size()!=N)||!std::isfinite(scale)||scale<0||!std::isfinite(eps)||eps<0)
         throw std::runtime_error("invalid resident MoE route");
     auto& d=*a.resident;
     if(d.pending!=-1)throw std::runtime_error("unfinished resident route");
     auto start=std::chrono::steady_clock::now();
     const auto& w=d.layers[layer];
-    check(cudaMemcpy(a.input.p,x.data(),N*sizeof(float),cudaMemcpyHostToDevice));
-    auto* raw=reinterpret_cast<const uint8_t*>(a.input.p);
+    a.hc_input=hc;
+    if(!hc)check(cudaMemcpy(a.input.p,x.data(),N*sizeof(float),cudaMemcpyHostToDevice));
+    auto* raw=reinterpret_cast<const uint8_t*>(a.activations());
     launch(0,w.router,raw,N,256,N*4,d.logits.p);
     if(d.parallel)select_route_parallel<<<1,256>>>(d.logits.p,d.routing.p,scale,eps);
     else select_route<<<1,1>>>(d.logits.p,d.routing.p,scale,eps);
@@ -562,11 +566,14 @@ std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<Cuda
     if(a.timing)a.timing->begin(MoeTiming::Shared);
     if(!moved)a.run_shared(layer,shared_clamp);
     if(a.timing){a.timing->end();a.timing->begin(MoeTiming::Merge);}
-    merge_output<<<N/256,256>>>(a.output.p,d.shared.p,d.sg.p,d.routing.p,d.result.p);check(cudaGetLastError());
+    // Merge is ordered after all activation readers on the compute stream.
+    float* result=a.hc_input?a.hc_input:d.result.p;
+    merge_output<<<N/256,256>>>(a.output.p,d.shared.p,d.sg.p,d.routing.p,result);check(cudaGetLastError());
     if(a.timing)a.timing->end();
-    std::vector<float> out(N);
+    std::vector<float> out(a.hc_input?N+4:N);
     const auto read_start=a.timing?MoeTiming::Clock::now():start;
-    check(cudaMemcpy(out.data(),d.result.p,N*sizeof(float),cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(out.data(),result,out.size()*sizeof(float),cudaMemcpyDeviceToHost));
+    a.hc_input=nullptr;
     if(a.timing)a.timing->result_read+=MoeTiming::ms(read_start);
     for(float v:out)if(!std::isfinite(v))throw std::runtime_error("nonfinite resident MoE output");
     if(a.timing)a.timing->collect();

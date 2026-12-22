@@ -13,6 +13,7 @@
 #include "strata/qwen4/gated_delta.hpp"
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
 #include "strata/qwen4/cuda_gdn_bridge.hpp"
+#include "strata/qwen4/hc_handoff.hpp"
 #endif
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
 #if !defined(STRATA_Q4_LLAMA_MOE_GRAPH) || !defined(STRATA_Q4_CUDA_GDN_CHAIN)
@@ -353,6 +354,8 @@ struct Forward {
     bool gpu_state_only=false,gpu_projections_only=false;
     std::unique_ptr<CudaHeadProjection> gpu_head;
     std::unique_ptr<CudaHcBank> gpu_hc;
+    bool direct=false;
+    HcHandoff link;
     std::unique_ptr<CudaQsaBank> gpu_qsa;
 #endif
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
@@ -489,8 +492,14 @@ struct Forward {
     HcMix trunk_mix(size_t i,bool ffn,const std::string& p,const Vec& x){
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
         if(gpu_hc){
-            auto v=gpu_hc->step(2*i+size_t(ffn),x);
             HcMix r;r.has_inject=true;
+            const size_t mixer=2*i+size_t(ffn);
+            if(direct){
+                if(link.data())throw std::logic_error("HC workspace still borrowed");
+                link.begin(mixer,gpu_hc->step_device(mixer,x));
+                return r;
+            }
+            auto v=gpu_hc->step(mixer,x);
             std::copy_n(v.data()+N,4,r.inject.data());
             v.resize(N);r.mixed=std::move(v);
             return r;
@@ -546,7 +555,8 @@ struct Forward {
                 out=proj("ssm_out.weight",G::V,N,gated);
                 dump.put(pos,"linear_attn_out"+suffix,out);
             } else if(gpu_gdn[i]&&!gpu_projections_only){
-                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled());
+                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled(),link.data());
+                if(direct)link.finish(2*i,r.output,att.inject);
                 dump.put(pos,"linear_attn_qkvz"+suffix,r.qkvz);
                 dump.put(pos,"beta_alpha"+suffix,r.ba);
                 // GPU raw convolution is not exported by the shared kernels.
@@ -584,7 +594,8 @@ struct Forward {
             }
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
             else if(gpu_qsa){
-                auto r=gpu_qsa->step(i/4,pos,att.mixed,dump.enabled());
+                auto r=gpu_qsa->step(i/4,pos,att.mixed,dump.enabled(),link.data());
+                if(direct)link.finish(2*i,r.output,att.inject);
                 dump.put(pos,"Qcur"+suffix,r.q);
                 dump.put(pos,"attn_pregate"+suffix,r.pregate);
                 dump.put(pos,"attn_gated"+suffix,r.gated);
@@ -631,7 +642,7 @@ struct Forward {
                     const auto shared_gate=w.mat(p+"ffn_gate_inp_shexp.weight",N,1);
                     MoeResult r;
                     if(resident_moe){
-                        auto route=gpu_experts->route(unsigned(i),f.mixed,scale,renorm);
+                        auto route=gpu_experts->route(unsigned(i),f.mixed,scale,renorm,link.data());
                         if(route_log)route_log->insert(route_log->end(),route.ids.begin(),route.ids.end());
                         r.route.ids.assign(route.ids.begin(),route.ids.end());
                         r.route.probs=std::move(route.probs);
@@ -646,6 +657,7 @@ struct Forward {
                         const unsigned expected=masks&&!record_masks?masks->at(pos*L+i):0;
                         if(shadow&&expected)shadow->submit(expected,batch,f.mixed,limit);
                         r.output=gpu_experts->finish(unsigned(i),batch,limit,opt(g,"qwen4exp.swiglu_clamp_shexp",i));
+                        if(direct)link.finish(2*i+1,r.output,f.inject);
                         if(shadow&&expected)shadow->join();
                         if(masks){
                             const unsigned actual=gpu_experts->last_miss_mask();
@@ -879,7 +891,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool shared_first=mode&&std::string(mode)=="SHARED";
+        const bool direct_mode=mode&&std::string(mode)=="DIRECT";
+        const bool shared_first=direct_mode||(mode&&std::string(mode)=="SHARED");
         const bool batch=shared_first||(mode&&std::string(mode)=="BATCH");
         const bool grouped=batch||(mode&&std::string(mode)=="GROUPED");
         const bool overlap=grouped||(mode&&std::string(mode)=="OVERLAP");
@@ -896,7 +909,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -935,7 +948,7 @@ int main(int argc,char** argv) {
                     if(overlap)std::cout<<"OVERLAP_ENABLED="<<int(grouped||timed)<<std::endl;
                     if(grouped)std::cout<<"GROUPED_ENABLED="<<int(batch||timed)<<std::endl;
                     if(batch)std::cout<<"BATCH_CACHE_ENABLED="<<int(shared_first||timed)<<std::endl;
-                    if(shared_first)std::cout<<"EARLY_SHARED_ENABLED="<<int(timed)<<std::endl;
+                    if(shared_first)std::cout<<"EARLY_SHARED_ENABLED="<<int(direct_mode||timed)<<std::endl;
                     std::cout<<"PINNED_EXPERTS tensors="<<(pinned?120:0)
                              <<" bytes="<<(pinned?routed_bytes:0)<<std::endl;
                     std::ifstream mem("/proc/meminfo");
@@ -948,7 +961,14 @@ int main(int argc,char** argv) {
                 f.route_log=&routes;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
                 if(overlap&&(grouped||timed))f.gpu_experts->enable_overlap(grouped&&(batch||timed));
-                if(batch&&(shared_first||timed))f.gpu_experts->enable_batch_cache(payloads,shared_first&&timed);
+                if(batch&&(shared_first||timed))f.gpu_experts->enable_batch_cache(payloads,shared_first&&(direct_mode||timed));
+                if(direct_mode){
+                    if(dump.enabled()||!f.gpu_hc||!f.gpu_qsa||!f.resident_moe||f.gpu_state_only||f.gpu_projections_only)
+                        throw std::runtime_error("DIRECT requires full untraced CUDA trunk");
+                    for(size_t i=0;i<L;++i)if(i%4!=3&&!f.gpu_gdn[i])
+                        throw std::runtime_error("DIRECT requires all GDN layers");
+                    f.direct=timed;
+                }
                 if(shadow_mode){
                     f.masks=&miss_masks;
                     f.record_masks=residual==ResidualMode::Verify;
@@ -1023,6 +1043,15 @@ int main(int argc,char** argv) {
                 if(routes!=reference_routes)throw std::runtime_error("ordered MoE routes differ");
                 std::cout<<"MOE_ORDERED_IDS="<<routes.size()<<std::endl;
             }
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+            if(direct_mode){
+                const auto n=timed?evaluated:0;
+                if(f.link.data()||f.link.gdn!=30*n||f.link.qsa!=10*n||f.link.moe!=40*n)
+                    throw std::runtime_error("incomplete HC handoffs");
+                std::cout<<"HC_DIRECT enabled="<<int(f.direct)<<" gdn="<<f.link.gdn
+                         <<" qsa="<<f.link.qsa<<" moe="<<f.link.moe<<std::endl;
+            }
+#endif
             f.profile.report(evaluated);
             if(mode)std::cout<<"RESIDUAL_TIMING step_s="<<step_time<<" write_s="<<write_time<<" argmax_s="<<argmax_time
                              <<" verified="<<f.verified<<std::endl;

@@ -6,9 +6,9 @@
 
 **Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe currently replays 128 fixed positions. Its throughput excludes output writing and token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
 
-## Current experiment · V7.4c
+## Current experiment · V7.5
 
-[Schedule the shared expert before upload waits](docs/QWEN4_SHARED.md) using the optional `shared` mode. Both variants use the [V7.4b cache](docs/QWEN4_BATCH_CACHE.md). CPU replay estimates useful and wasted speculative copies.
+[Keep HC activations on the GPU](docs/QWEN4_DIRECT.md) with the optional `direct` mode. Both variants retain [V7.4c](docs/QWEN4_SHARED.md) early shared expert scheduling.
 
 [Historical Ornith instructions](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.md) describe the previous model and server.
 
