@@ -5,6 +5,16 @@
 #include <vector>
 #include <array>
 namespace strata::qwen4 {
+class ExpertRegistration {
+    void* active=nullptr;
+public:
+    ExpertRegistration()=default;
+    ExpertRegistration(const ExpertRegistration&)=delete;
+    ExpertRegistration& operator=(const ExpertRegistration&)=delete;
+    void pin(void*,size_t);
+    void release();
+    ~ExpertRegistration();
+};
 // Independent from GGML and CUDA headers.
 struct CudaExpertMatrix {uint32_t type;const uint8_t* data;size_t bytes,in,out;};
 struct CudaExpertView {unsigned id;CudaExpertMatrix gate,up,down;};

@@ -54,8 +54,18 @@ def shadow_profile(field, log, active, misses):
     return dict(zip(("cpu", "dispatch", "tail", "join", "read", "upload"), metrics[2:]))
 
 
-def summarize(run, moe=False, shadow=False):
-    moe = moe or shadow
+def pin_profile(field, active):
+    count, size = field(r"PINNED_EXPERTS tensors=(\d+) bytes=(\d+)$")
+    require((int(count), int(size)) == ((120, 10452 << 20) if active else (0, 0)),
+            "wrong registration state")
+    ms = float(field(r"PROFILE stage=moe seconds=\S+ ms_per_token=(\S+) "))
+    require(math.isfinite(ms) and ms > 0, "invalid MoE time")
+    return ms
+
+
+def summarize(run, moe=False, shadow=False, pin=False):
+    moe = moe or shadow or pin
+    moe_times = [[], []]
     ids = (run / "tokens.ids").read_text().split()
     passes = (run / "forward.log").read_text().split("FORWARD_RUN_BEGIN ")[1:]
     require(len(ids) == 128 and len(passes) == 5, "expected 128 IDs and five passes")
@@ -96,7 +106,7 @@ def summarize(run, moe=False, shadow=False):
         timed = i in (2, 3)
         label = mode
         if moe:
-            cache, values = moe_profile(field, log, timed and not shadow)
+            cache, values = moe_profile(field, log, timed and not shadow and not pin)
             if shadow:
                 values = shadow_profile(field, log, timed, int(cache[2]))
             if reference is None:
@@ -105,6 +115,12 @@ def summarize(run, moe=False, shadow=False):
             if timed:
                 samples.append(values)
             label = ("SHADOW" if shadow else "EVENTS") if timed else "CONTROL"
+        if pin:
+            ms = pin_profile(field, timed)
+            label = "PINNED" if timed else "PAGEABLE"
+            if i:
+                moe_times[int(timed)].append(ms)
+                print(f"{label} moe_ms_pos={ms:.5f}")
         if i:
             steps[int(timed)].append(step)
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
@@ -112,12 +128,18 @@ def summarize(run, moe=False, shadow=False):
     a, b = map(statistics.mean, steps)
     print("RESIDUAL_BIT_EXACT=PASS checks=10240 FULL_LOGITS_BIT_EXACT=PASS passes=5")
     if moe:
-        if shadow:
+        if pin:
+            ma, mb = map(statistics.mean, moe_times)
+            print(f"PIN_ABBA pageable_pos_s={128/a:.4f} pinned_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                  f"pageable_moe_ms_pos={ma:.5f} pinned_moe_ms_pos={mb:.5f}")
+        elif shadow:
             print(f"SHADOW_ABBA control_pos_s={128/a:.4f} diagnostic_pos_s={128/b:.4f} overhead_pct={(b/a-1)*100:.2f}")
         else:
             print(f"MOE_ABBA control_pos_s={128/a:.4f} events_pos_s={128/b:.4f} time_overhead_pct={(b/a-1)*100:.2f}")
         print(f"ORDERED_ROUTES=PASS hits={reference[1]} misses={reference[2]} "
               f"upload_mib_pos={int(reference[5])/128/2**20:.3f}")
+        if pin:
+            return
         for key in samples[0]:
             x, y = (sample[key] for sample in samples)
             print(f"{key} ms_pos={(x+y)/2:.5f} B1={x:.5f} B2={y:.5f}")
@@ -131,4 +153,4 @@ def summarize(run, moe=False, shadow=False):
 
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
-    summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow")
+    summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin")

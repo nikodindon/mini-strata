@@ -10,6 +10,20 @@
 #include <set>
 namespace strata::qwen4 {
 using namespace cuda_probe;
+void ExpertRegistration::pin(void* p,size_t bytes){
+    if(active)throw std::logic_error("duplicate expert registration");
+    check(cudaHostRegister(p,bytes,cudaHostRegisterDefault));
+    active=p;
+}
+void ExpertRegistration::release(){
+    if(!active)return;
+    check(cudaHostUnregister(active));
+    active=nullptr;
+}
+ExpertRegistration::~ExpertRegistration(){
+    if(active&&cudaHostUnregister(active)!=cudaSuccess)
+        std::cerr<<"expert unregistration failed during cleanup\n";
+}
 // Named namespace avoids nvcc host-stub ambiguity with the GDN bridge.
 namespace expert_cuda_detail {
 constexpr size_t MIB=1u<<20, N=2048, F=512, K=8, STAGE=2*MIB;

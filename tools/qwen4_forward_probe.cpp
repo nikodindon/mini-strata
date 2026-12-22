@@ -1,6 +1,7 @@
 // Fixed Qwen4 35B text-only CPU correctness runner. No GGML dependency.
 // All trunk weights are eagerly copied into anonymous host allocations.
 // Short-context, token-at-a-time, F32 activations; not a performance engine.
+#include "strata/qwen4/expert_arena.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/hyper_connection.hpp"
 #ifdef STRATA_Q4_LLAMA_HC_GRAPH
@@ -76,16 +77,20 @@ static PleHashConfig hash_config(const GgufFile& g) {
     arr(g,"qwen4exp.ple.head_offsets",c.offsets);
     arr(g,"qwen4exp.ple.head_vocab_sizes",c.sizes);return c;
 }
+constexpr size_t routed_bytes=size_t(10452)<<20;
 struct Stored {
     TensorInfo info;
-    std::unique_ptr<uint8_t[]> data;
+    std::unique_ptr<uint8_t[]> owner;
+    uint8_t* data;
     size_t bytes;
 };
 class Resident {
+    ExpertArena arena;
     std::map<std::string,Stored> weights;
     std::map<std::string,Vec> hc_f32;
 public:
-    explicit Resident(const GgufFile& g,bool precise_hc=false) {
+    void* routed() const { return arena.checked(120); }
+    explicit Resident(const GgufFile& g,bool precise_hc=false,bool pin=false):arena(0) {
         std::vector<const TensorInfo*> order;
         uint64_t total=0;
         for(auto& t:g.tensors()) {
@@ -115,6 +120,7 @@ public:
         std::ifstream mem("/proc/meminfo");std::string line;uint64_t available=0;
         while(std::getline(mem,line))if(line.rfind("MemAvailable:",0)==0)available=std::stoull(line.substr(13))*1024;
         if(!available||available<total+extra+(uint64_t(1)<<30))throw std::runtime_error("not enough available RAM for resident trunk, HC expansion and 1 GiB margin");
+        if(pin)arena=ExpertArena(routed_bytes);
         std::sort(order.begin(),order.end(),[](auto* a,auto* b){return a->offset<b->offset;});
         std::ifstream file(g.path(),std::ios::binary);
         if(!file)throw std::runtime_error("cannot open model");
@@ -123,11 +129,12 @@ public:
         for(auto* t:order) {
             size_t n=tensor_payload_bytes(*t);
             // No zero-fill of the entire table before reading.
-            Stored s{*t,std::unique_ptr<uint8_t[]>(new uint8_t[n]),n};
+            Stored s{*t,nullptr,arena.take(t->name,n),n};
+            if(!s.data){s.owner.reset(new uint8_t[n]);s.data=s.owner.get();}
             file.seekg(g.data_start()+t->offset);
             for(size_t off=0;off<n;) {
                 size_t step=std::min(n-off,size_t(8)<<20);
-                if(!file.read(reinterpret_cast<char*>(s.data.get()+off),step))throw std::runtime_error("short read "+t->name);
+                if(!file.read(reinterpret_cast<char*>(s.data+off),step))throw std::runtime_error("short read "+t->name);
                 off+=step;done+=step;
                 if(done>=next){std::cout<<"LOAD_MIB="<<(done>>20)<<std::endl;next=done+(1ull<<30);}
             }
@@ -137,7 +144,7 @@ public:
         if(precise_hc){
             for(const auto& item:weights)if(is_hc(item.second.info)){
                 const auto& t=item.second;const size_t in=t.info.shape[0],out=t.info.shape[1];
-                DenseProjection m{t.info.type,t.data.get(),t.bytes,in,out};
+                DenseProjection m{t.info.type,t.data,t.bytes,in,out};
                 const size_t stride=m.validate();Vec decoded(in*out);
                 for(size_t row=0;row<out;++row)
                     decode_dense_row(m.type,m.data+row*stride,stride,decoded.data()+row*in,in);
@@ -154,7 +161,7 @@ public:
     }
     DenseProjection mat(const std::string& k,size_t in,size_t out)const {
         auto& t=get(k,out==1?std::vector<uint64_t>{in}:std::vector<uint64_t>{in,out});
-        DenseProjection m{t.info.type,t.data.get(),t.bytes,in,out};m.validate();return m;
+        DenseProjection m{t.info.type,t.data,t.bytes,in,out};m.validate();return m;
     }
     DenseProjection hc_mat(const std::string& k,size_t in,size_t out)const {
         auto it=hc_f32.find(k);
@@ -167,12 +174,12 @@ public:
     Vec small(const std::string& k,const std::vector<uint64_t>& shape)const {
         auto& t=get(k,shape);Vec v(t.info.elements());
         if(t.info.type!=0&&t.info.type!=1&&t.info.type!=30)throw std::runtime_error("unexpected scalar type "+k);
-        decode_dense_row(t.info.type,t.data.get(),t.bytes,v.data(),v.size());return v;
+        decode_dense_row(t.info.type,t.data,t.bytes,v.data(),v.size());return v;
     }
     DenseProjection expert(const std::string& k,size_t in,size_t out,size_t id)const {
         auto& t=get(k,{in,out,E});size_t bytes=dense_row_bytes(t.info.type,in)*out;
         if(id>=E||t.bytes!=bytes*E)throw std::runtime_error("invalid bank "+k);
-        return {t.info.type,t.data.get()+id*bytes,bytes,in,out};
+        return {t.info.type,t.data+id*bytes,bytes,in,out};
     }
 };
 static HcMix mix(const Resident& w,const std::string& p,const Vec& x,float eps,bool inject) {
@@ -499,7 +506,7 @@ struct Forward {
         auto& t=w.get("token_embd.weight",{N,V});
         if(t.info.type!=8)throw std::runtime_error("unexpected embedding");
         Vec emb(N);size_t stride=N/32*34;
-        decode_embedding_row(8,t.data.get()+size_t(id)*stride,stride,emb.data(),N);
+        decode_embedding_row(8,t.data+size_t(id)*stride,stride,emb.data(),N);
         Vec x=hc_init(emb);
         dump.put(pos,"hc_init",x);
         profile.mark(ForwardProfile::EMBED);
@@ -511,7 +518,7 @@ struct Forward {
                 using P=PleWeights;P a;a.eps=eps;
                 auto& table=w.get("per_layer_token_embd.weight",{128,cfg.physical_rows});
                 if(table.info.type!=20||table.bytes!=size_t(cfg.physical_rows)*72)throw std::runtime_error("unexpected PLE storage");
-                auto raw=gather_ple(hash.rows(id,prev1,prev2),cfg.logical_rows,[&](uint32_t r,uint8_t* dst,size_t n){std::memcpy(dst,table.data.get()+size_t(r)*72,n);});
+                auto raw=gather_ple(hash.rows(id,prev1,prev2),cfg.logical_rows,[&](uint32_t r,uint8_t* dst,size_t n){std::memcpy(dst,table.data+size_t(r)*72,n);});
                 Vec e(raw.begin(),raw.end());
                 dump.put(pos,"ple_embd",e);
                 a.norm_key=small("ple_norm_key.weight",{C});a.norm_query=small("ple_norm_query.weight",{C});
@@ -872,7 +879,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool breakdown=shadow_mode||(mode&&std::string(mode)=="MOE");
+        const bool pin_mode=mode&&std::string(mode)=="PIN";
+        const bool breakdown=pin_mode||shadow_mode||(mode&&std::string(mode)=="MOE");
         std::vector<unsigned> miss_masks;
         unsigned workers=5;
         if(shadow_mode){
@@ -884,13 +892,13 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
 #endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
-        Resident r(g,policy=="BOTH_F32");
+        Resident r(g,policy=="BOTH_F32",pin_mode);
         auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false,ResidualMode residual=ResidualMode::Default,bool timed=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
@@ -909,6 +917,15 @@ int main(int argc,char** argv) {
             Q4Trace dump(path);Forward f(r,g,force_cpu,threads,trunk,cache_mib,cuda_head,cuda_hc,cuda_qsa,cuda_moe,parallel_router);
             std::vector<unsigned> routes;
             if(breakdown){
+                if(pin_mode){
+                    std::cout<<"PINNED_EXPERTS tensors="<<(timed?120:0)
+                             <<" bytes="<<(timed?routed_bytes:0)<<std::endl;
+                    std::ifstream mem("/proc/meminfo");
+                    std::string line;
+                    while(std::getline(mem,line))
+                        if(line.rfind("MemAvailable:",0)==0||line.rfind("SwapFree:",0)==0)
+                            std::cout<<"PIN_RAM "<<line<<std::endl;
+                }
                 routes.reserve(ids.size()*40*8);
                 f.route_log=&routes;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
@@ -919,9 +936,9 @@ int main(int argc,char** argv) {
                         f.shadow=std::make_unique<MissShadow>(workers);
                         f.gpu_experts->prepare_shadow_upload();
                     }
-                }else if(timed)f.gpu_experts->enable_moe_timing();
+                }else if(timed&&!pin_mode)f.gpu_experts->enable_moe_timing();
 #endif
-                std::cout<<"MOE_EVENTS="<<int(timed&&!shadow_mode)<<std::endl;
+                std::cout<<"MOE_EVENTS="<<int(timed&&!shadow_mode&&!pin_mode)<<std::endl;
             }
             f.profile.split_residual=mode!=nullptr;
             f.residual_mode=ab?residual:(mode?ResidualMode::Native:ResidualMode::Default);
@@ -1044,10 +1061,19 @@ int main(int argc,char** argv) {
                     throw std::runtime_error("ABBA needs five fresh distinct output paths");
             const ResidualMode modes[]={ResidualMode::Verify,ResidualMode::Default,ResidualMode::Native,
                                         ResidualMode::Native,ResidualMode::Default};
-            for(size_t i=0;i<5;++i)
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+            ExpertRegistration registration;
+            if(pin_mode)r.routed(); // Validate the entire arena before VERIFY.
+#endif
+            for(size_t i=0;i<5;++i){
+#ifdef STRATA_Q4_CUDA_EXPERT_CACHE
+                if(pin_mode&&i==2)registration.pin(r.routed(),routed_bytes);
+                if(pin_mode&&i==4)registration.release();
+#endif
                 run(paths[i].c_str(),false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",
                     expert_mib,true,true,true,true,true,
                     breakdown&&i>0?ResidualMode::Native:modes[i],breakdown&&(i==2||i==3));
+            }
         }else{
             if(router_control)run(router_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,true,false);
             run(argv[2],false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,
