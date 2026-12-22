@@ -891,7 +891,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool hcplanes=mode&&std::string(mode)=="HCPLANES";
+        const bool sharedplanes=mode&&std::string(mode)=="SHAREDPLANES";
+        const bool hcplanes=sharedplanes||(mode&&std::string(mode)=="HCPLANES");
         const bool planes_mode=hcplanes||(mode&&std::string(mode)=="PLANES");
         const bool decay_mode=planes_mode||(mode&&std::string(mode)=="DECAY");
         const bool direct_mode=decay_mode||(mode&&std::string(mode)=="DIRECT");
@@ -912,7 +913,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -980,9 +981,15 @@ int main(int argc,char** argv) {
                         std::cout<<"HEAD_PLANES enabled="<<int(hcplanes||timed)<<" setup_ms="<<((hcplanes||timed)?ms:0)<<std::endl;
                         if(hcplanes){
                             start=std::chrono::steady_clock::now();
-                            if(timed)f.gpu_hc->enable_planes();
+                            if(sharedplanes||timed)f.gpu_hc->enable_planes();
                             ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-                            std::cout<<"HC_PLANES matrices="<<(timed?160:0)<<" setup_ms="<<(timed?ms:0)<<std::endl;
+                            std::cout<<"HC_PLANES matrices="<<((sharedplanes||timed)?160:0)<<" setup_ms="<<((sharedplanes||timed)?ms:0)<<std::endl;
+                            if(sharedplanes){
+                                start=std::chrono::steady_clock::now();
+                                if(timed)f.gpu_experts->enable_shared_planes();
+                                ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                                std::cout<<"SHARED_PLANES matrices="<<(timed?120:0)<<" setup_ms="<<(timed?ms:0)<<std::endl;
+                            }
                         }
                     }
                 }

@@ -4,7 +4,7 @@
 #include "strata/qwen4/cuda_probe_kernels.cuh"
 #include <algorithm>
 #include <cmath>
-#include "strata/qwen4/head_planes.hpp"
+#include "strata/qwen4/cuda_planes.cuh"
 #include <iostream>
 namespace strata::qwen4 {
 using namespace cuda_probe;
@@ -142,64 +142,6 @@ std::vector<float> CudaGdnLayer::step_state(const std::vector<float>& q,const st
     check(cudaMemcpy(d.projected.p+W::C+W::V,b.data(),b.size()*sizeof(float),cudaMemcpyHostToDevice));
     d.run_state();
     return read(d.recurrent.p+W::V,W::V);
-}
-namespace head_planes {
-// One warp owns a disjoint 1088-byte tile. Load the entire tile before
-// overwriting it, including when repacking the activation scratch buffer.
-__global__ void transpose(uint8_t* data,int tiles){
-    int t=(blockIdx.x*blockDim.x+threadIdx.x)/32;
-    if(t>=tiles)return;
-    const int lane=threadIdx.x&31;
-    auto* dst=data+size_t(t)*tile;
-    const auto* src=dst+34*lane;
-    const uint16_t d=uint16_t(src[0])|(uint16_t(src[1])<<8);
-    unsigned q[words];
-    #pragma unroll
-    for(int j=0;j<words;++j)q[j]=u32(src+2+4*j);
-    __syncwarp();
-    *reinterpret_cast<uint16_t*>(dst+scale(lane))=d;
-    #pragma unroll
-    for(int j=0;j<words;++j)*reinterpret_cast<unsigned*>(dst+code(lane,j))=q[j];
-}
-template<int Tiles>
-__global__ void project(const uint8_t* __restrict__ w,const uint8_t* __restrict__ x,
-                        float* out,int rows){
-    const int r=(blockIdx.x*blockDim.x+threadIdx.x)/32;
-    if(r>=rows)return;
-    const int lane=threadIdx.x&31;
-    float sum=0;
-    #pragma unroll
-    for(int t=0;t<Tiles;++t){
-        const auto* p=w+(size_t(r)*Tiles+t)*tile;
-        const auto* a=x+t*tile;
-        int dot=0;
-        #pragma unroll
-        for(int j=0;j<words;++j){
-            int k=code(lane,j);
-            dot=__dp4a(*reinterpret_cast<const int*>(p+k),*reinterpret_cast<const int*>(a+k),dot);
-        }
-        sum+=(f16(p+scale(lane))*f16(a+scale(lane)))*dot;
-    }
-    for(int delta=16;delta;delta/=2)sum+=__shfl_down_sync(0xffffffffu,sum,delta);
-    if(lane==0)out[r]=sum;
-}
-// Four consecutive 256-wide rows per warp. Each group consumes the
-// same eight activation blocks, with the original reduction order.
-__global__ void project_up(const uint8_t* w,const uint8_t* x,float* out){
-    const int tid=blockIdx.x*blockDim.x+threadIdx.x;
-    const int lane=tid&31, sub=lane&7;
-    const auto* p=w+(tid/32)*tile;
-    int dot=0;
-    #pragma unroll
-    for(int j=0;j<words;++j){
-        dot=__dp4a(*reinterpret_cast<const int*>(p+code(lane,j)),
-                    *reinterpret_cast<const int*>(x+code(sub,j)),dot);
-    }
-    float sum=0;
-    sum+=(f16(p+scale(lane))*f16(x+scale(sub)))*dot;
-    for(int delta=4;delta;delta/=2)sum+=__shfl_down_sync(0xffffffffu,sum,delta,8);
-    if(sub==0)out[tid/8]=sum;
-}
 }
 struct CudaHeadProjection::Impl {
     bool planes=false;
@@ -374,7 +316,7 @@ float* CudaHcBank::step_device(size_t mixer,const std::vector<float>& residual){
     if(d.planes){
         pack_q8<32,true><<<HC_R/32,32>>>(d.low.p,d.scratch.p);
         check(cudaGetLastError());
-        head_planes::project_up<<<HC_C/16,128>>>(m.up.data,d.scratch.p,d.gate.p);
+        head_planes::project_short<8><<<HC_C/16,128>>>(m.up.data,d.scratch.p,d.gate.p);
         check(cudaGetLastError());
     }else m.up.run(d.low.p,d.scratch.p,d.gate.p);
     reduce<<<HC_N/256,256>>>(d.normed.p,d.gate.p,d.result.p);

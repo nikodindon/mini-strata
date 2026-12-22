@@ -103,11 +103,12 @@ def planes_profile(field, active):
     return ms, setup
 
 
-def hcplanes_profile(field, active):
-    count, elapsed = field(r"HC_PLANES matrices=(\d+) setup_ms=(\S+)$")
+def hcplanes_profile(field, active, shared=False):
+    prefix, expected = ("SHARED_PLANES", 120) if shared else ("HC_PLANES", 160)
+    count, elapsed = field(prefix + r" matrices=(\d+) setup_ms=(\S+)$")
     setup = float(elapsed)
-    require(int(count) == (160 if active else 0) and math.isfinite(setup) and
-            (setup > 0 if active else setup == 0), "invalid HC setup")
+    require(int(count) == (expected if active else 0) and math.isfinite(setup) and
+            (setup > 0 if active else setup == 0), f"invalid {prefix} setup")
     return setup
 
 
@@ -152,7 +153,9 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False):
+    hcplanes = hcplanes or sharedplanes
+    shared_setup = []
     planes = planes or hcplanes
     hc_setup = []
     direct = direct or decay or planes
@@ -223,8 +226,13 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                             field("CACHE_DECAY4=1$")
                             head = planes_profile(field, hcplanes or timed)
                             if hcplanes:
-                                elapsed = hcplanes_profile(field, timed)
-                                if timed:
+                                elapsed = hcplanes_profile(field, sharedplanes or timed)
+                                if sharedplanes:
+                                    extra = hcplanes_profile(field, timed, shared=True)
+                                    if timed:
+                                        shared_setup.append(extra)
+                                    head = (head[0],head[1]+elapsed)
+                                elif timed:
                                     hc_setup.append(elapsed)
                             if i:
                                 heads[int(timed)].append(head)
@@ -251,7 +259,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if hcplanes:
+                    if sharedplanes:
+                        label = "SHAREDPLANES" if timed else "HCPLANES"
+                    elif hcplanes:
                         label = "HCPLANES" if timed else "PLANES"
                     elif planes:
                         label = "PLANES" if timed else "DECAY4"
@@ -294,12 +304,15 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
         if hcplanes:
             (aa, af), (ba, bf) = [tuple(map(statistics.mean,zip(*samples))) for samples in combined]
             (ha, sa), (hb, sb) = [tuple(map(statistics.mean,zip(*samples))) for samples in heads]
-            setup = statistics.mean(hc_setup)
+            setup = statistics.mean(shared_setup if sharedplanes else hc_setup)
             cache = policies[0]["full"]
-            print(f"HCPLANES_CHECK matrices=160 decay4_hits={cache['hits']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
-            print(f"HCPLANES_ABBA planes_pos_s={128/a:.4f} hcplanes_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+            tag, matrices, base, test, stage = (
+                ("SHAREDPLANES",120,"hcplanes","sharedplanes","shared") if sharedplanes else
+                ("HCPLANES",160,"planes","hcplanes","hc"))
+            print(f"{tag}_CHECK matrices={matrices} decay4_hits={cache['hits']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
+            print(f"{tag}_ABBA {base}_pos_s={128/a:.4f} {test}_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
                   f"attn_saved_ms_pos={aa-ba:.5f} moe_saved_ms_pos={af-bf:.5f} saved_ms_pos={(a-b)*1000/128:.5f} "
-                  f"logits_a_ms_pos={ha:.5f} logits_b_ms_pos={hb:.5f} hc_setup_ms={setup:.4f} "
+                  f"logits_a_ms_pos={ha:.5f} logits_b_ms_pos={hb:.5f} {stage}_setup_ms={setup:.4f} "
                   f"gain_with_setup_pct={((a+sa/1000)/(b+(sb+setup)/1000)-1)*100:.2f}")
             return
         if planes:
@@ -386,4 +399,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes")

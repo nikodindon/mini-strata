@@ -5,6 +5,7 @@
 #include "strata/qwen4/cuda_grouped_experts.cuh"
 #include <algorithm>
 #include <cmath>
+#include "strata/qwen4/cuda_planes.cuh"
 #include <cstring>
 #include <math_constants.h>
 #include <iostream>
@@ -237,7 +238,8 @@ size_t dense_row_moe(const CudaExpertMatrix& m,unsigned type,size_t in,size_t ou
     return stride;
 }
 struct ResidentMoe {
-    struct Layer {const uint8_t *router,*shared_gate,*gate,*up,*down;};
+    struct Layer {const uint8_t *router,*shared_gate; uint8_t *gate,*up,*down;};
+    bool planes=false;
     Device<uint8_t> weights;
     std::vector<Layer> layers;
     Device<float> logits{256},sg{1},shared{N},result{N};
@@ -329,12 +331,28 @@ struct CudaExpertCache::Impl {
         auto& a=*this;
         auto& d=*resident;
         const auto& w=d.layers[layer];
-        launch_pack(8,a.activations(),N,d.q8_input.p);
-        launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
-        launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
+        if(d.planes){
+            pack_q8<32,true><<<N/32,32>>>(a.activations(),d.q8_input.p);
+            check(cudaGetLastError());
+            head_planes::project<2,true><<<2*F/4,128>>>(w.gate,d.q8_input.p,a.gate.p,F,w.up,a.up.p);
+            check(cudaGetLastError());
+        }else{
+            launch_pack(8,a.activations(),N,d.q8_input.p);
+            launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
+            launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
+        }
         swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,shared_clamp);check(cudaGetLastError());
-        launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
-        launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
+        if(d.planes){
+            // Input has been consumed on this stream. The short activation
+            // needs one full scratch tile, larger than the raw hidden buffer.
+            pack_q8<32,true><<<F/32,32>>>(a.hidden.p,d.q8_input.p);
+            check(cudaGetLastError());
+            head_planes::project_short<16><<<N/8,128>>>(w.down,d.q8_input.p,d.shared.p);
+            check(cudaGetLastError());
+        }else{
+            launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
+            launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
+        }
         launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.activations()),N,1,N*4,d.sg.p);
         if(batch_cache)++shared_calls;
     }
@@ -513,6 +531,21 @@ void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool
         throw std::runtime_error("batch cache requires fresh grouped MoE");
     p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes,decay4);
     p->early_shared=early_shared;
+}
+void CudaExpertCache::enable_shared_planes(){
+    using namespace expert_cuda_detail;
+    static_assert(N==2048&&F==512);
+    if(!p->resident||p->resident->planes||p->layers||!p->batch_cache||!p->early_shared)
+        throw std::logic_error("shared planes require fresh early shared MoE");
+    constexpr int tiles=N*F/32*34/head_planes::tile;
+    for(auto& layer:p->resident->layers){
+        for(auto* data:{layer.gate,layer.up,layer.down}){
+            head_planes::transpose<<<(tiles+3)/4,128>>>(data,tiles);
+            check(cudaGetLastError());
+        }
+    }
+    check(cudaStreamSynchronize(0));
+    p->resident->planes=true;
 }
 void CudaExpertCache::enable_moe_timing(){
     if(!p->resident||p->layers||p->timing||p->queue)throw std::runtime_error("expected a fresh resident MoE");

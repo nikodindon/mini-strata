@@ -26,6 +26,18 @@ class PlanesTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 hcplanes_profile(lambda _: args, True)
 
+    def test_shared_setup(self):
+        def read(count, ms, active=True):
+            def field(pattern):
+                self.assertTrue(pattern.startswith("SHARED_PLANES "))
+                return count, ms
+            return hcplanes_profile(field, active, shared=True)
+        self.assertEqual(read("120","2.5"),2.5)
+        self.assertEqual(read("0","0",False),0)
+        for args in [("160","2"),("120","nan"),("119","4"),("120","2",False)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                read(*args)
+
     def test_setup(self):
         def read(active, flag, setup, ms="5"):
             values = iter([(flag, setup), ms])
