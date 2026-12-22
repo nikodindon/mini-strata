@@ -37,6 +37,7 @@ class CudaHeadProjection {
 public:
     explicit CudaHeadProjection(CudaGdnMatrixView);
     ~CudaHeadProjection();
+    void enable_planes();
     CudaHeadProjection(const CudaHeadProjection&)=delete;
     CudaHeadProjection& operator=(const CudaHeadProjection&)=delete;
     std::vector<float> step(const std::vector<float>& input);

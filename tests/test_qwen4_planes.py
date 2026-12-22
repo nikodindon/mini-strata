@@ -1,0 +1,31 @@
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from qwen4_summarize_residual import planes_profile
+
+
+class PlanesTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "g++ required")
+    def test_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/"mapping"
+            subprocess.run(["g++", "-std=c++17", "-I", ROOT/"include",
+                            ROOT/"tests/test_qwen4_head_planes.cpp", "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+
+    def test_setup(self):
+        def read(active, flag, setup, ms="5"):
+            values = iter([(flag, setup), ms])
+            return planes_profile(lambda pattern: next(values), active)
+        self.assertEqual(read(False, "0", "0"), (5, 0))
+        self.assertEqual(read(True, "1", "12"), (5, 12))
+        for args in [(False,"1","12"), (True,"1","nan"), (True,"1","0"),
+                     (False,"0","1"), (True,"1","12","inf")]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                read(*args)

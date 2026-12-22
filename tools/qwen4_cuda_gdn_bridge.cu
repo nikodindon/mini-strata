@@ -4,6 +4,7 @@
 #include "strata/qwen4/cuda_probe_kernels.cuh"
 #include <algorithm>
 #include <cmath>
+#include "strata/qwen4/head_planes.hpp"
 #include <iostream>
 namespace strata::qwen4 {
 using namespace cuda_probe;
@@ -142,7 +143,49 @@ std::vector<float> CudaGdnLayer::step_state(const std::vector<float>& q,const st
     d.run_state();
     return read(d.recurrent.p+W::V,W::V);
 }
+namespace head_planes {
+// One warp owns a disjoint 1088-byte tile. Load the entire tile before
+// overwriting it, including when repacking the activation scratch buffer.
+__global__ void transpose(uint8_t* data,int tiles){
+    int t=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(t>=tiles)return;
+    const int lane=threadIdx.x&31;
+    auto* dst=data+size_t(t)*tile;
+    const auto* src=dst+34*lane;
+    const uint16_t d=uint16_t(src[0])|(uint16_t(src[1])<<8);
+    unsigned q[words];
+    #pragma unroll
+    for(int j=0;j<words;++j)q[j]=u32(src+2+4*j);
+    __syncwarp();
+    *reinterpret_cast<uint16_t*>(dst+scale(lane))=d;
+    #pragma unroll
+    for(int j=0;j<words;++j)*reinterpret_cast<unsigned*>(dst+code(lane,j))=q[j];
+}
+__global__ void project(const uint8_t* __restrict__ w,const uint8_t* __restrict__ x,
+                        float* out,int rows){
+    const int r=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(r>=rows)return;
+    const int lane=threadIdx.x&31;
+    float sum=0;
+    #pragma unroll
+    for(int t=0;t<2;++t){
+        const auto* p=w+size_t(r)*row+t*tile;
+        const auto* a=x+t*tile;
+        int dot=0;
+        #pragma unroll
+        for(int j=0;j<words;++j){
+            int k=code(lane,j);
+            dot=__dp4a(*reinterpret_cast<const int*>(p+k),*reinterpret_cast<const int*>(a+k),dot);
+        }
+        sum+=(f16(p+scale(lane))*f16(a+scale(lane)))*dot;
+    }
+    for(int delta=16;delta;delta/=2)sum+=__shfl_down_sync(0xffffffffu,sum,delta);
+    if(lane==0)out[r]=sum;
+}
+}
 struct CudaHeadProjection::Impl {
+    bool planes=false;
+    static_assert(N==2048);
     static constexpr int V=248320;
     static CudaGdnMatrixView checked(CudaGdnMatrixView m){
         if(m.type!=8||m.in!=N||m.out!=V||m.bytes!=size_t(V)*N/32*34)
@@ -165,10 +208,24 @@ struct CudaHeadProjection::Impl {
 };
 CudaHeadProjection::CudaHeadProjection(CudaGdnMatrixView m):p(std::make_unique<Impl>(m)){}
 CudaHeadProjection::~CudaHeadProjection()=default;
+void CudaHeadProjection::enable_planes(){
+    if(p->planes)throw std::logic_error("head already packed");
+    constexpr int tiles=2*Impl::V;
+    head_planes::transpose<<<(tiles+3)/4,128>>>(p->matrix.data,tiles);
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(0));
+    p->planes=true;
+}
 std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
     if(input.size()!=N)throw std::runtime_error("invalid GPU head input");
     upload(p->dx,input);
-    p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
+    if(p->planes){
+        launch_pack(8,p->dx.p,N,p->scratch.p);
+        head_planes::transpose<<<1,64>>>(p->scratch.p,2);
+        check(cudaGetLastError());
+        head_planes::project<<<(Impl::V+3)/4,128>>>(p->matrix.data,p->scratch.p,p->dy.p,Impl::V);
+        check(cudaGetLastError());
+    }else p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
     return read(p->dy.p,Impl::V);
 }
 namespace {

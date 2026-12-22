@@ -93,6 +93,16 @@ def grouped_profile(field, log, active, transfers):
     return stats
 
 
+def planes_profile(field, active):
+    enabled, elapsed = field(r"HEAD_PLANES enabled=([01]) setup_ms=(\S+)$")
+    setup = float(elapsed)
+    require(int(enabled) == active and math.isfinite(setup) and
+            (setup > 0 if active else setup == 0), "invalid head setup")
+    ms = float(field(r"PROFILE stage=logits seconds=\S+ ms_per_token=(\S+) "))
+    require(math.isfinite(ms) and ms > 0, "invalid logits time")
+    return ms, setup
+
+
 def direct_profile(field, active):
     counts = tuple(map(int, field(r"HC_DIRECT enabled=([01]) gdn=(\d+) qsa=(\d+) moe=(\d+)$")))
     require(counts == ((1,3840,1280,5120) if active else (0,0,0,0)), "invalid HC handoff counts")
@@ -105,11 +115,11 @@ def direct_profile(field, active):
     return stage("hc_attention")+stage("gdn")+stage("qsa"), stage("hc_ffn")+stage("moe")
 
 
-def check_batch(run, counters, transfers, groups, shared_moves=None, direct=False, decay=False):
+def check_batch(run, counters, transfers, groups, shared_moves=None, direct=False, decay=False, planes=False):
     from qwen4_cache_replay import MIB, batch_replay, expected_counts, load, replay
     sizes, rows, _ = load(run / "native.f32.routes", 128, None)
     budget = counters[0][0]*MIB
-    candidate = batch_replay(rows, sizes, budget, 32)
+    candidate = batch_replay(rows, sizes, budget, 32, decay=planes)
     shared = shared_moves is not None
     control = candidate if shared else replay(rows, sizes, "global_lru", budget, 32)
     if shared:
@@ -134,8 +144,9 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False):
-    direct = direct or decay
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False):
+    direct = direct or decay or planes
+    heads = [[], []]
     shared = shared or direct
     combined = [[], []]
     shared_moves = [] if shared else None
@@ -198,9 +209,14 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                 if shared:
                     field(f"EARLY_SHARED_ENABLED={int(direct or timed)}$")
                     if direct:
-                        if decay:
+                        if planes:
+                            field("CACHE_DECAY4=1$")
+                            head = planes_profile(field, timed)
+                            if i:
+                                heads[int(timed)].append(head)
+                        elif decay:
                             field(f"CACHE_DECAY4={int(timed)}$")
-                        values_pair = direct_profile(field, decay or timed)
+                        values_pair = direct_profile(field, planes or decay or timed)
                         if i:
                             combined[int(timed)].append(values_pair)
                     shared_moves.append(int(field(r"SHARED_SCHEDULE calls=5120 before_wait=(\d+)$")))
@@ -221,7 +237,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if decay:
+                    if planes:
+                        label = "PLANES" if timed else "DECAY4"
+                    elif decay:
                         label = "DECAY4" if timed else "DIRECT"
                     elif direct:
                         label = "DIRECT" if timed else "SHARED"
@@ -246,7 +264,7 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
     if batch:
-        policies = check_batch(run, counters, overlap_stats, group_stats, shared_moves, direct, decay)
+        policies = check_batch(run, counters, overlap_stats, group_stats, shared_moves, direct, decay, planes)
     if overlap and not batch:
         require(len(overlap_stats) == (5 if grouped else 2) and len(set(overlap_stats)) == 1,
                 "different transfer schedules")
@@ -257,6 +275,14 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
     if batch:
         ma, mb = map(statistics.mean, moe_times)
         print("ORDERED_ROUTES=PASS CACHE_REPLAY=PASS passes=5")
+        if planes:
+            (ha, _), (hb, setup) = [tuple(map(statistics.mean,zip(*samples))) for samples in heads]
+            cache = policies[0]["full"]
+            print(f"PLANES_CHECK decay4_hits={cache['hits']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
+            print(f"PLANES_ABBA decay_pos_s={128/a:.4f} planes_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                  f"logits_a_ms_pos={ha:.5f} logits_b_ms_pos={hb:.5f} saved_ms_pos={(a-b)*1000/128:.5f} "
+                  f"setup_ms={setup:.4f} gain_with_setup_pct={(a/(b+setup/1000)-1)*100:.2f}")
+            return
         if decay:
             for policy in policies:
                 full = policy["full"]
@@ -333,4 +359,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes")
