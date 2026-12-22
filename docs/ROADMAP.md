@@ -1,117 +1,93 @@
-# Roadmap technique — Mini-Strata
+# Mini-Strata · Feuille de route Qwen4 35B
 
-> Plan de recherche, non contrat de performance. Les cases cochées signifient qu'un essai a été exécuté, pas que la parité numérique est acquise. Les interfaces proposées sont des esquisses, pas des options actuellement disponibles.
+**GTX 1650 SUPER 4 Go · SM75 · Ryzen 5 1600 AF · 32 Gio de RAM · Linux**
 
-## R0 — Consolider le socle Qwen3.6
+[Accueil](../README.md) · [Développement](https://github.com/nikodindon/mini-strata/tree/dev/qwen4-sm75) · [Mesures et protocole](https://github.com/nikodindon/mini-strata/blob/dev/qwen4-sm75/docs/MINI_STRATA_QWEN4_SM75.md)
 
-- [x] Compiler et exécuter le moteur historique Strata v0.2.15 avec MMQ sur Pascal sm_61.
-- [x] Ajouter IQ3_XXS down, réduire les buffers d'attention et protéger les soustractions de tailles.
-- [x] Supprimer facultativement le bloc MTP inutilisé.
-- [x] Publier les trois patches historiques et préserver leur provenance.
-- [x] Compiler sur Turing sm_75 et exécuter Ornith IQ3_XXS.
-- [x] Tester localement la déquantification générique des projections FP32 via ggml (publication à confirmer).
-- [ ] Rendre explicites les dépendances CMake de ggml-base, y compris les builds sans pool CPU si supportés.
-- [ ] Vérifier bornes des types, géométrie des blocs, taille des données et valeurs finies ; conserver les chemins F32/F16/BF16/Q8 existants.
-- [ ] Valider logits sur tokens fixes, prefill vs decode token par token, MMQ vs grouped vs llama.cpp ; mesurer cosine, erreur absolue, top-k et divergences ; comparer aux variations normales de précision.
-- [ ] Tester génération réelle, arrêt, reprise, tool calls et cohérence sur code.
-- [ ] Ajouter tests de non-régression, capture de logs et configuration reproductible.
+## Le défi du million
 
-**Critère de sortie :** aucun NaN/Inf, pas de régression inexpliquée de logits ou de qualité ; tests répétables sur les deux machines. Un code retour 0 ne suffit pas.
+**Faire tenir une session de 1 048 576 tokens, retrouver des informations éloignées et poursuivre la génération sur une carte de 4 Go.** Toute décision de développement sera évaluée sur Qwen4-35B-A3B IQ2_M. Ornith reste le témoin historique. Les autres modèles, GPU et interfaces généralistes sortent du programme actif.
 
-## R1 — Performance MoE et campagne Ornith
+Le modèle déclare cette longueur d’entraînement. La sonde CUDA actuelle s’arrête à 128 positions. Entre les deux, trois difficultés se cumulent. Il faut loger les états en mémoire, rester assez rapide sur PCIe et conserver la qualité de sélection de l’attention. On publiera le dernier palier réellement validé pour chacune de ces contraintes.
 
-| Machine | Modèles | Cible exploratoire |
+## Point de départ · décembre 2026
+
+- [x] Inventaire du GGUF et référence CPU sur 128 positions de texte.
+- [x] Routeur parallèle et recombinaison native des résidus. Parité binaire avec leurs témoins respectifs.
+- [x] Chronométrage des experts et comparaison CPU en parallèle du GPU. Le GPU produit les logits de référence.
+- [ ] Résoudre ou caractériser les écarts avec llama.cpp. Sur la séquence de référence, le premier choix concorde à 114 positions sur 128.
+- [ ] Lever la limite de la sonde courte et mesurer une vraie génération.
+
+Le témoin actuel traite environ 15 positions/s sur entrées imposées. Les 18,53 tokens/s de llama.cpp b13599 ont été obtenus en génération sur 2 783 tokens avec un contexte alloué de 50 176. Ces deux chiffres mesurent des tâches différentes. Le pic historique de 40,1 tokens/s concerne Ornith sur une séquence courte.
+
+## V7 · Réduire le temps par token
+
+| Étape | Travail | Critère de décision |
 |---|---|---|
-| Nitro, Pascal 4 Gio / 16 Go | Qwen3.6 UD-IQ2_XXS, Ornith IQ1_M/IQ2_M si compatibles et disponibles | 150–200 t/s PP, 20–25 t/s TG |
-| Desktop, Turing 4 Gio / 32 Go | Ornith IQ3_XXS puis IQ2_M, APEX-i-mini, IQ3_S, IQ3_M, CRACK-Q3_K_M, Q4_K_M | 200–250 t/s PP, 30–40 t/s TG |
+| 7.0 | Comparer entrées imposées et génération libre, déterminer la première divergence, vérifier EOS, réinitialisation et reprise | Même GGUF, même séquence et mêmes paramètres documentés pour chaque comparaison |
+| 7.1 · en cours | Épingler uniquement les poids des experts routés. Garder la grande table PLE en mémoire ordinaire | Mesurer le temps complet du calcul, les octets épinglés et la pression RAM. Exiger les mêmes routes et logits |
+| 7.2 | Préparer deux buffers de transfert et calculer les experts résidents pendant les copies | Protéger les emplacements encore lus, mesurer l’attente résiduelle et vérifier l’ordre de réduction |
+| 7.3 | Grouper les huit experts, fusionner Gate/Up/SwiGLU et évaluer DP4A et les formats d’activation | Compter les lancements CUDA, isoler préremplissage et décodage, contrôler chaque format IQ |
+| 7.4 | Rejouer les décisions du cache hors ligne, puis tester les meilleures politiques sur la carte | Comparer coût par token, Mio transférés et évictions à budget égal |
+| 7.5 | Conserver les identifiants, les décisions de cache et les activations sur GPU entre opérations compatibles | Mesurer les synchronisations et le débit à qualité égale |
 
-Les objectifs ne sont ni acquis ni nécessairement simultanés ; le modèle exact, le contexte et les quantifications devront figurer dans chaque résultat.
+**Cibles de génération courte** — rejoindre 22 tokens/s, puis 30. Explorer 40 et 50 sans extrapoler aux grands contextes. Réserver un essai CPU avec découpage par lignes, activation Q8_K partagée, buffers réutilisés et 3 à 6 threads. Le premier essai à cinq threads par experts entiers a fini en retard sur environ 95 % des lots. Comparer à nouveau le temps CPU et les sorties individuelles avant toute substitution.
 
-- [ ] Comparer exactement le même GGUF sur Pascal/Turing et llama.cpp (commit épinglé, même PP/TG, contexte, quantification KV).
-- [ ] Mesurer MMQ, native INT8 (si formats couverts), grouped ; profils CUDA et temps par couche.
-- [ ] Étudier le choix des tuiles MMQ sur Turing TU116, notamment DP4A vs MMA. Vérifier les instructions réelles et la cohérence des dispatchs hôte/device et des tailles de mémoire partagée ; ne pas supposer que sm_75 garantit un chemin optimal.
-- [ ] Mode expérimental DP4A compilé pour sm_75, dans un build séparé ; tests numériques avant comparaison.
-- [ ] Balayer chunks 128/256/512/1024, slots et workers CPU (Nitro 3–4, desktop 5–8 à mesurer).
-- [ ] Tester budget swaps 512/1024 puis adaptatif ; mesurer coût des copies, hits et vitesse soutenue.
-- [ ] Corriger le biais de parcours par couche et la décroissance inégale des scores ; comparer round-robin et classement global par gain attendu.
-- [ ] Exploiter les compteurs de routage déjà collectés au prefill pour préchauffer le cache ; éviter de compter les drafts rejetés.
-- [ ] Allocation non uniforme par couche, hystérésis, évictions par coût/bénéfice, cache persistant de statistiques anonymes et facultatif.
-- [ ] Étudier staging par groupes d'experts, buffers partagés et allocation élastique ; vérifier synchronisation des deux flux CUDA.
-- [ ] Tester MTP/DFlash uniquement si supportés par modèle et moteur, mesurer tokens acceptés et coût total.
+### Quels experts méritent la VRAM ?
 
-## R2 — Adaptive Context Engine
+1. Rejouer les mêmes traces à froid et à chaud. Comparer LRU global, LRU par couche et fréquence avec décroissance (CRF, huit classes, demi-vie de 128 tokens).
+2. Estimer la réutilisation sur 16, 128 et 1 024 tokens et sur la session. Mesurer le temps de transfert réellement visible après recouvrement.
+3. Classer les candidats selon la probabilité de réutilisation multipliée par le temps évitable et divisée par leur taille. Déduire le coût de remplacement avant admission.
+4. Essayer un espace de transit pour les experts ponctuels. Garantir une voie d’exécution aux couches peu fréquentes et redistribuer le surplus aux couches les plus rentables.
+5. Séparer les traces d’apprentissage et d’évaluation. Tester code, conversation et changements de sujet. Le routeur garde le dernier mot sur les huit experts exécutés.
 
-Le contexte de 262 144 tokens est un objectif d'usage agentique, non une exigence de tous les modèles. Respecter la limite native et les paramètres RoPE de chaque GGUF. Le moteur historique n'a actuellement qu'un KV FP32. Le moteur moderne a déjà démontré une allocation 32K en Q4 sur le Nitro, mais seulement PP2048/TG256.
+## V8 · Attention QSA et cache KV hybride
 
-Pour Qwen3.6, 10 couches attention, 2 têtes KV, dimension 256, hors MTP : taille K+V brute par token = 10 × 2 × 2 × 256 × octets/élément. Q4_0 = 18 octets par bloc de 32, Q8_0 = 34. À 262144 tokens : FP32 10 Gio, FP16 5 Gio, Q8_0 2,656 Gio, Q4_0 1,406 Gio. Hors alignements, états GDN, buffers et métadonnées. Ne pas extrapoler cette géométrie à Qwen4.
+Qwen4 combine 30 couches récurrentes GDN et 10 couches d’attention QSA. L’indexeur note des groupes de quatre positions. Il peut retenir 512 groupes, plus la fin incomplète. Le calcul du score reste sensible à la longueur du contexte.
 
-### R2a — Capacité et attention exacte
-- [ ] Porter Q4_0/Q8_0 du moteur moderne avec formats, rotations éventuelles et kernels compatibles sm_61/sm_75.
-- [ ] Éliminer les grosses allocations proportionnelles au contexte quand possible (split-K, tuiles bornées, garde de taille de ligne de scores).
-- [ ] KV par pages allouées à la demande ; budget VRAM dynamique avec marge CUDA ; récupérer des slots experts au fur et à mesure, sans OOM ni oscillations.
-- [ ] Offload sélectif du KV en RAM épinglée ; tester streaming par blocs avec chevauchement transferts/calcul.
-- [ ] Attention hybride exacte : GPU sur pages résidentes, CPU AVX2 sur pages RAM ; retourner par tête maximum m, somme exp l et somme pondérée u, fusion stable m=max(mA,mB), l=exp(mA-m)*lA+exp(mB-m)*lB, u idem, sortie u/l. Appliquer masque causal et GQA de manière identique. Parité à quantification identique.
-- [ ] Mesurer bande passante réellement effective et réutilisation des K/V entre têtes ; choisir CPU/GPU selon coût mesuré, pas seulement la récence.
-- [ ] Comparer placement VRAM intégral, RAM intégral, hybride, streaming ; à 256K, retransférer 1,406 Gio par token via PCIe à 13,8 Go/s coûte ~109 ms hors calcul (plafond idéal ~9,1 t/s).
-
-### R2b — Sessions agents
-- [ ] Réutiliser le plus long préfixe tokenisé identique ; clés de cache incluant modèle, template, tokenizer et paramètres pertinents.
-- [ ] Checkpoints GDN et KV, restauration/rollback, invalidation après édition ou compression du prompt, libération des pages devenues inutiles.
-- [ ] Tester les compressions successives OpenCode, appels d'outils volumineux, préfixes partagés et reprise après erreur.
-- [ ] MTP/vérification groupée pour amortir certaines lectures KV ; mesurer acceptation et coût complet.
-
-### R2c — Recherche optionnelle avec compromis qualité
-- [ ] Quantification mixte K/V et par âge ou importance (Q8/Q4 puis formats plus compressés), mesurer rappel et code.
-- [ ] Attention sélective par pages (inspiration QUEST) : score de pertinence, fenêtres récentes et pages d'instructions, budget configurable, repli exact. Ne pas assimiler un contexte stocké à un contexte effectivement consulté.
-- [ ] Évaluer retrieval long contexte, dépendances de code anciennes, multi-hop, tâches agentiques et qualité de compression. Mode approximatif opt-in, jamais activé silencieusement.
-
-**Matrice :** contextes réellement remplis 2K, 8K, 32K, 64K, 128K, 256K ; PP, TTFT, TG soutenu, RAM/VRAM, taux de cache, qualité. Objectif desktop exploratoire : 15–20 t/s à 256K, non démontré. Sur Nitro, privilégier d'abord capacité stable et débit mesuré.
-
-## R3 — Qwen4 et stockage hiérarchique
-
-Le moteur historique q36 ne prend pas en charge Qwen4. Importer une base moderne épinglée après audit des licences, géométrie PLE/Engram, formats et chemins CUDA. Réutiliser les mécanismes upstream effectivement présents, sans présumer que toutes les combinaisons fonctionnent sur Pascal.
-
-- [ ] R3.0 : inventorier le GGUF Qwen4, tailles exactes des poids denses, experts, PLE, KV et buffers ; vérifier espace disque avant copie.
-- [ ] R3.1 : importer la base moderne dans une branche dédiée, adapter sm_61/sm_75, vérifier les kernels et la parité. Comparer à llama.cpp.
-- [ ] R3.2 Performance : Qwen4 entièrement résident si quantification compatible ; desktop IQ1_M/IQ2_XS/IQ2_M disponibles, choisir après inventaire.
-- [ ] R3.3 Hybrid : experts tous en RAM, PLE/Engram partiellement en RAM et SSD, lookup à la demande, cache de lignes indépendant, déduplication et regroupement des lectures de prompt ; comparer mmap/lazy existant.
-- [ ] R3.4 Extended : budget RAM explicite, experts froids sur SSD, cache GPU/CPU/SSD, chargements asynchrones bornés, prefetch des experts probables et coût d'une mauvaise prédiction.
-- [ ] R3.5 : gérer tailles de staging, éventuellement par expert plutôt que couche entière ; éviter double copie inutile, contention avec KV et cache système.
-- [ ] R3.6 : instrumentation hits RAM/VRAM, octets lus par token, latence p50/p95, page faults, IOPS, profondeur de file, erreurs I/O, préchargements inutiles. Pas de promesse de vitesse à partir du débit séquentiel annoncé.
-
-**Cibles :** Nitro Qwen4 Q3 avec PLE et éventuellement experts froids sur SSD SATA ; desktop Qwen4 Q4 (Q5 exploratoire) avec experts résidents si possible et PLE partiellement sur SSD. Aucun de ces chargements n'est validé dans notre moteur à ce stade. Ne pas confondre nombre de paramètres actifs et poids denses. Les MoE 70–120B sont hors priorité : leur faisabilité dépend de la géométrie, du volume d'experts activés et de la latence SSD.
-
-## R4 — Serveur et ergonomie
-
-- [ ] API compatible OpenAI, streaming, annulation, templates exacts, tool calls, erreurs explicites.
-- [ ] Sélection explicite des modes Performance/Hybrid/Extended ; auto facultatif avec plan mémoire affiché et confirmation avant recours au SSD.
-- [ ] Limites mémoire et repli contrôlé ; ne pas épuiser le disque système ni déclencher le swap non maîtrisé.
-- [ ] Profils Pascal/Turing reproductibles, logs structurés, tests OpenCode en sessions réelles.
-- [ ] Documentation utilisateur, scripts de benchmark, CI CPU et tests GPU manuels, attribution upstream.
-
-## Branches et gouvernance
-
-| Branche | Statut / création |
-|---|---|
-| main | Documentation et décisions, existe |
-| experimental/pascal-iq2-mmq | Socle historique, existe ; poursuivre les patches Ornith et validations ici |
-| experimental/turing-dp4a | Créer depuis le socle historique au premier patch de dispatch |
-| experimental/adaptive-context | Créer après stabilisation du chargeur et choix de base KV |
-| experimental/qwen4-tiered-storage | Créer depuis une base moderne épinglée au moment de l'import, pas depuis q36 par défaut |
-
-Ne pas créer de branches vides prématurément. Les chantiers n'ont pas tous le même ancêtre ; conserver historique et licences, petits commits testables, aucun GGUF ni log privé dans Git. Ne pas fusionner automatiquement les historiques indépendants de main et du moteur.
-
-## R5 — Catalogue multi-modèles et extensibilité
-
-Après stabilisation d'Ornith et du moteur Qwen4, étudier une interface commune pour les architectures, chargeurs GGUF, kernels, routage MoE, gestion KV/états récurrents, stockage et templates agentiques. Ne pas imposer une abstraction coûteuse au chemin chaud avant de disposer de plusieurs backends validés.
-
-| Modèle | Intérêt | Priorité |
+| Étape | Livrable | Validation |
 |---|---|---|
-| Ornith 1.5 35B-A3B IQ3_XXS | Référence fixe du sprint desktop | Immédiate |
-| Qwen3.6 35B-A3B | Témoin de parité et de portabilité des optimisations | Immédiate |
-| Qwen4 35B | PLE/Engram et stockage hiérarchique | R3 |
-| Laguna XS 2.1 | Candidat programmation agentique | À évaluer |
-| Nemotron 3.5 Lightning 30B-A3B | Candidat architecture hybride et contexte long | À évaluer |
-| LFM2.5 24B-A2B | Candidat faible coût actif, notamment Nitro | À évaluer |
+| 8.0 | Passer de l’attention dense courte à QSA sur GPU, avec préremplissage par blocs | Tester 127/128/129 et 2 047 à 2 053 positions, y compris les groupes incomplets et la première exclusion |
+| 8.1 | KV Q4_0 de référence, puis portage Turbo3 à 14 octets pour 32 valeurs | Mesurer la dérive des logits et le rappel face au KV de référence |
+| 8.2 | Une clé regroupée par groupe terminé, clés brutes de la fin en construction, indexeur Q8_0 | Comparer les groupes retenus, les égalités, RoPE et la restauration après coupure de groupe |
+| 8.3 | Historique complet en RAM, pages récentes et réutilisées sur GPU, transferts ciblés à double buffer | Comparer la même quantification en tout GPU et en hybride. Mesurer les octets inutiles par groupe demandé |
+| 8.4 | Qualification à 32K, 64K, 128K et 256K | Publier résultats, échecs et mémoire maximale par palier |
 
-Ces candidats ne sont pas déclarés compatibles : vérifier les model cards, licences, géométrie, formats GGUF, contexte natif et kernels au moment de leur intégration. Comparer qualité sur tâches OpenCode, mémoire réelle, PP/TG, TTFT et stabilité. Prévoir un registre de capacités par backend, une découverte des GGUF locaux et des profils matériels ; refuser explicitement les architectures non prises en charge. Aucun nouveau téléchargement ou portage pendant le sprint Ornith IQ3_XXS. Ne créer une branche par architecture qu'au premier patch concret.
+Tester d’abord la pagination à format identique pour isoler les erreurs de placement. Les pages de 256 tokens d’Ornith peuvent rester une unité d’allocation. Transférer des sous-groupes contigus évitera de lire 256 positions pour quatre utiles. Préserver les données nécessaires aux retours arrière, changements de préfixe et checkpoints en RAM.
+
+### Budget de stockage à vérifier
+
+Hypothèse mono-session avec 32 768 positions Turbo3 sur GPU, historique complet Turbo3 en RAM et indexeur regroupé Q8_0 sur GPU. Les colonnes de mémoire sont en Mio.
+
+| Contexte | KV et indexeur Q4_0 classiques en VRAM | Historique Turbo3 en RAM | KV résident GPU | Indexeur compact GPU | Total GPU projeté |
+|---:|---:|---:|---:|---:|---:|
+| 32 768 | 225 | 140 | 140 | 10,625 | 150,625 |
+| 65 536 | 450 | 280 | 140 | 21,25 | 161,25 |
+| **131 072** | 900 | 560 | 140 | 42,5 | **182,5** |
+| **262 144** | 1 800 | 1 120 | 140 | 85 | **225** |
+| 524 288 | 3 600 | 2 240 | 140 | 170 | 310 |
+| **1 048 576** | **7 200** | **4 480** | **140** | **340** | **480** |
+
+Par position, le KV principal Turbo3 coûte 10 × 2 × 2 × 256 × 14/32 = 4 480 octets. L’indexeur compact coûte en moyenne 10 × 128 × 34/32 ÷ 4 = 340 octets. La référence Q4_0 utilise 7 200 octets avec l’indexeur observé.
+
+**Les 480 Mio ne couvrent que ces deux structures.** Ajouter poids, états récurrents, experts, activations, tables de pages, rotations, buffers de transfert, allocations CUDA et réserve graphique. À un million, les 4,375 Gio d’historique s’ajoutent à une charge hôte déjà proche de 23 Gio si le tronc complet reste en RAM. Mesurer la marge réelle au chargement et pendant le préremplissage. Libérer les copies hôtes devenues inutiles avant d’augmenter le contexte. Éviter la pagination disque.
+
+## V9 · Partager la mémoire et pousser le contexte
+
+- **9.0** — mesurer la VRAM libre avec et sans bureau. Réserver les poids et états permanents, puis arbitrer entre pages KV, cache d’experts et buffers temporaires. Récupérer les zones de préremplissage après leur dernier lecteur et les restituer avant le prochain lot.
+- **9.1** — tester la prédiction des transitions entre couches et le préchargement quand le bus est libre. Comptabiliser les prédictions inutiles. Les profils persistants seront facultatifs, locaux, liés au modèle et sans texte des requêtes.
+- **9.2** — évaluer CUDA Graphs, sélection du prochain token sur GPU et MTP séparément. Mesurer les tokens acceptés et le coût de vérification.
+- **9.3** — remplir 524 288 puis **1 048 576** positions, génération comprise. Tester la reprise de session et la stabilité de la RAM. Conserver un palier inférieur utilisable si le temps de réponse ou la qualité se dégrade.
+
+## V10 · Utilisation quotidienne
+
+Serveur local compatible OpenAI, streaming, outils OpenCode, sauvegarde et reprise. Le moniteur distinguera mémoire allouée et utilisée, temps avant le premier token, débits, transferts PCIe, mémoire hôte, pages KV et experts résidents. Cible exploratoire de préremplissage de 150 à 250 tokens/s avec longueur et taille de lot publiées.
+
+## Comment valider un palier
+
+- Consigner les commits, le modèle, les quantifications, le contexte réellement rempli, le lot, les threads et l’état du bureau. Utiliser un échauffement, alterner les variantes et répéter au moins cinq fois pour une décision finale. Rapporter médiane et latence p95.
+- Tester les recherches en début, milieu et fin de contexte, les questions à plusieurs indices et une tâche de code vérifiée par exécution. Garder une réserve pour la réponse dans la limite annoncée.
+- Pour une modification de placement, exiger des routes et logits identiques à format égal. Pour une nouvelle quantification, publier la dérive, le recouvrement des sélections et les résultats des tâches.
+- Refuser une validation fondée sur la seule allocation. Publier le dernier palier stable avec son débit, sa qualité et ses pics RAM/VRAM.
+
+[Historique Turbo3](https://github.com/nikodindon/mini-strata/blob/experimental/hybrid-kv/docs/MINI_STRATA_V5_HYBRID_VALIDATION.md) · [Cache MoE llama.cpp](https://github.com/ggml-org/llama.cpp/blob/06a0bf6714f1b4192af5a0e7e777dbedd699f95b/docs/moe-cache.md) · [HiSparse](https://arxiv.org/abs/2608.07009) · [MoE-CORE](https://arxiv.org/abs/2610.01950)
