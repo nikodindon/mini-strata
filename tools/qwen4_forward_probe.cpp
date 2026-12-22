@@ -1082,6 +1082,28 @@ int main(int argc,char** argv) {
             }
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
             if(overlap)registration.release();
+            // The five ordered sequences have already been compared in memory.
+            // Export outside timing, without tokens, logits or model weights.
+            if(grouped&&std::getenv("STRATA_Q4_EXPORT_ROUTES")){
+                const auto file=base+".routes";
+                if(std::ifstream(file).good())throw std::runtime_error("route file exists");
+                std::ofstream out(file,std::ios::binary);
+                out.write("Q4ROUTE1",8);
+                for(size_t layer=0;layer<L;++layer){
+                    const auto p="blk."+std::to_string(layer)+".";
+                    const size_t size=r.expert(p+"ffn_gate_exps.weight",N,F,0).bytes+
+                        r.expert(p+"ffn_up_exps.weight",N,F,0).bytes+
+                        r.expert(p+"ffn_down_exps.weight",F,N,0).bytes;
+                    for(unsigned shift=0;shift<32;shift+=8)out.put(char((size>>shift)&255));
+                }
+                for(unsigned id:reference_routes){
+                    if(id>=E)throw std::runtime_error("invalid route export");
+                    out.put(char(id));
+                }
+                out.close();
+                if(!out)throw std::runtime_error("cannot save routes");
+                std::cout<<"ROUTE_FILE="<<file<<std::endl;
+            }
 #endif
         }else{
             if(router_control)run(router_control,false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",expert_mib,true,true,true,true,false);
