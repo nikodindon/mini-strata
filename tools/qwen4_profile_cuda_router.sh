@@ -2,7 +2,7 @@
 # Fixed-token paired serial vs warp-parallel router; both resident CUDA MoE.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB] [router|residual|moe|shadow|pin]}")
+MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB] [router|residual|moe|shadow|pin|overlap]}")
 LLAMA=$(realpath "${2:?missing llama checkout}")
 REF=$(realpath -e "${3:?missing reference directory}") || {
   echo "Run inside mini-strata-qwen4 with the existing text128 reference directory." >&2
@@ -10,7 +10,7 @@ REF=$(realpath -e "${3:?missing reference directory}") || {
 }
 BUDGET=${4:-1024}
 MODE=${5:-router}
-[[ "$MODE" == router || "$MODE" == residual || "$MODE" == moe || "$MODE" == shadow || "$MODE" == pin ]] || exit 2
+[[ "$MODE" == router || "$MODE" == residual || "$MODE" == moe || "$MODE" == shadow || "$MODE" == pin || "$MODE" == overlap ]] || exit 2
 unset STRATA_Q4_RESIDUAL
 [[ "$BUDGET" =~ ^[1-9][0-9]{0,3}$ ]] && (( BUDGET <= 2048 )) || { echo "cache must be 1..2048 MiB" >&2; exit 2; }
 test -r "$MODEL"
@@ -65,6 +65,8 @@ if [[ "$MODE" != router ]]; then
       -L"$LIBDIR" -lggml-cpu -lggml-base -o "$RUN/test-miss"
     "$RUN/test-miss" | tee -a "$RUN/cpu.log"
     export STRATA_Q4_RESIDUAL=SHADOW STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
+  elif [[ "$MODE" == overlap ]]; then
+    export STRATA_Q4_RESIDUAL=OVERLAP STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
   elif [[ "$MODE" == pin ]]; then
     export STRATA_Q4_RESIDUAL=PIN STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
   elif [[ "$MODE" == moe ]]; then

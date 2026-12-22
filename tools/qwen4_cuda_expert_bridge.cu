@@ -1,3 +1,4 @@
+#include "strata/qwen4/expert_schedule.hpp"
 #include "strata/qwen4/cuda_expert_bridge.hpp"
 #include "strata/qwen4/expert_cache_index.hpp"
 #include "strata/qwen4/cuda_expert_kernels.cuh"
@@ -275,6 +276,23 @@ struct ResidentMoe {
     }
 };
 }
+namespace expert_cuda_detail {
+struct TransferQueue {
+    cudaStream_t stream=nullptr;
+    std::array<cudaEvent_t,K> ready{};
+    uint64_t independent=0,fallback=0,async_copies=0,serial_copies=0;
+    void init(){
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        for(auto& event:ready)check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
+    }
+    ~TransferQueue(){
+        // Drain pending reads of pinned host memory even on an exception.
+        if(stream)cudaStreamSynchronize(stream);
+        for(auto event:ready)if(event)cudaEventDestroy(event);
+        if(stream)cudaStreamDestroy(stream);
+    }
+};
+}
 struct CudaExpertCache::Impl {
     size_t budget,bytes;
     ExpertCacheIndex index;
@@ -283,11 +301,64 @@ struct CudaExpertCache::Impl {
     ExpertCodebooks books;
     std::unique_ptr<expert_cuda_detail::ResidentMoe> resident;
     std::unique_ptr<expert_cuda_detail::MoeTiming> timing;
+    std::unique_ptr<expert_cuda_detail::TransferQueue> queue;
     unsigned miss_mask=0;
     std::unique_ptr<Device<float>> shadow_scratch;
     uint64_t staging_misses=0,staging_bytes=0,layers=0;
     double seconds=0;
     explicit Impl(size_t mib):budget(mib),bytes(expert_cuda_detail::arena_size(mib)),index(bytes),arena(bytes){}
+    void compute_expert(size_t j,const CudaExpertView& e,float clamp,const uint8_t* g,
+                        const uint8_t* u,const uint8_t* d,size_t rg,size_t ru,size_t rd){
+        auto& a=*this;
+        launch_expert(e.gate.type,g,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,rg,a.gate.p,a.books);
+        launch_expert(e.up.type,u,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,ru,a.up.p,a.books);
+        expert_cuda_detail::swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,clamp);check(cudaGetLastError());
+        launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
+        launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
+    }
+    void run_overlap(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
+        using namespace expert_cuda_detail;
+        // finish() ends with a blocking result read. Every previous layer's
+        // readers and their upload dependencies have therefore retired.
+        launch_pack(15,input.p,N,packed_input.p);
+        ExpertSchedule plan;
+        std::array<size_t,K> rg{},ru{},rd{};
+        std::set<unsigned> ids;
+        miss_mask=0;
+        for(size_t j=0;j<K;++j){
+            const auto& e=experts[j];
+            if(e.id>=256||!ids.insert(e.id).second)throw std::runtime_error("invalid expert id");
+            rg[j]=row(e.gate,N,F);
+            ru[j]=row(e.up,N,F);
+            rd[j]=row(e.down,F,N);
+            const size_t n=e.gate.bytes+e.up.bytes+e.down.bytes;
+            const auto slot=index.access(layer*256+e.id,n);
+            plan.slots[j]={slot.offset,n,slot.hit};
+            if(!slot.hit)miss_mask|=1u<<j;
+        }
+        const bool ok=plan.submit([&](size_t j,bool async){
+            const auto& e=experts[j];
+            auto* g=arena.p+plan.slots[j].offset;
+            auto* u=g+e.gate.bytes;
+            auto* d=u+e.up.bytes;
+            cudaStream_t stream=async?queue->stream:nullptr;
+            check(cudaMemcpyAsync(g,e.gate.data,e.gate.bytes,cudaMemcpyHostToDevice,stream));
+            check(cudaMemcpyAsync(u,e.up.data,e.up.bytes,cudaMemcpyHostToDevice,stream));
+            check(cudaMemcpyAsync(d,e.down.data,e.down.bytes,cudaMemcpyHostToDevice,stream));
+            if(async){
+                check(cudaEventRecord(queue->ready[j],stream));
+                ++queue->async_copies;
+            }else ++queue->serial_copies;
+        },[&](size_t j,bool wait){
+            if(wait)check(cudaStreamWaitEvent(0,queue->ready[j],0));
+            const auto& e=experts[j];
+            auto* g=arena.p+plan.slots[j].offset;
+            auto* u=g+e.gate.bytes;
+            // Keep the original output lane for merge_output and shadow reads.
+            compute_expert(j,e,clamp,g,u,u+e.up.bytes,rg[j],ru[j],rd[j]);
+        });
+        if(ok)++queue->independent;else ++queue->fallback;
+    }
     void run_routed(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
         auto& a=*this;
         miss_mask=0;
@@ -317,11 +388,7 @@ struct CudaExpertCache::Impl {
                 if(timing)timing->end();
             }
             if(timing)timing->begin(hit?Timing::Hit:Timing::Miss);
-            launch_expert(e.gate.type,g,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,rg,a.gate.p,a.books);
-            launch_expert(e.up.type,u,a.packed_input.p,expert_cuda_detail::N,expert_cuda_detail::F,ru,a.up.p,a.books);
-            expert_cuda_detail::swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,clamp);check(cudaGetLastError());
-            launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
-            launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
+            compute_expert(j,e,clamp,g,u,d,rg,ru,rd);
             if(timing)timing->end();
         }
     }
@@ -370,8 +437,14 @@ void CudaExpertCache::upload_shadow(const std::vector<float>& rows){
     check(cudaMemcpy(p->shadow_scratch->p,rows.data(),rows.size()*sizeof(float),cudaMemcpyHostToDevice));
     check(cudaStreamSynchronize(0));
 }
+void CudaExpertCache::enable_overlap(){
+    if(!p->resident||!p->budget||p->layers||p->timing||p->queue)
+        throw std::runtime_error("overlap requires fresh cached resident MoE");
+    p->queue=std::make_unique<expert_cuda_detail::TransferQueue>();
+    p->queue->init();
+}
 void CudaExpertCache::enable_moe_timing(){
-    if(!p->resident||p->layers||p->timing)throw std::runtime_error("expected a fresh resident MoE");
+    if(!p->resident||p->layers||p->timing||p->queue)throw std::runtime_error("expected a fresh resident MoE");
     p->timing=std::make_unique<expert_cuda_detail::MoeTiming>();
 }
 CudaResidentMoeRoute CudaExpertCache::route(unsigned layer,const std::vector<float>& x,float scale,float eps){
@@ -415,7 +488,8 @@ std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<Cuda
     for(size_t j=0;j<K;++j)if(experts[j].id!=unsigned(d.selected.ids[j]))
         throw std::runtime_error("resident MoE selected ID mismatch");
     auto start=std::chrono::steady_clock::now();
-    a.run_routed(layer,experts,clamp);
+    if(a.queue)a.run_overlap(layer,experts,clamp);
+    else a.run_routed(layer,experts,clamp);
     const auto& w=d.layers[layer];
     if(a.timing)a.timing->begin(MoeTiming::Shared);
     launch_pack(8,a.input.p,N,d.q8_input.p);
@@ -450,6 +524,9 @@ void CudaExpertCache::report(size_t tokens)const{
              <<" batch_seconds=";
     if(a.resident)std::cout<<"not_isolated";else std::cout<<a.seconds;
     std::cout<<std::endl;
+    if(a.queue)std::cout<<"OVERLAP_STATS independent="<<a.queue->independent
+        <<" fallback="<<a.queue->fallback<<" async_experts="<<a.queue->async_copies
+        <<" serial_experts="<<a.queue->serial_copies<<std::endl;
     if(a.timing)a.timing->report();
     if(a.resident)std::cout<<"CUDA_MOE_TOTAL calls="<<a.resident->calls
         <<" route_seconds="<<a.resident->route_seconds<<" finish_seconds="<<a.resident->finish_seconds

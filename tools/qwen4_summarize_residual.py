@@ -63,7 +63,23 @@ def pin_profile(field, active):
     return ms
 
 
-def summarize(run, moe=False, shadow=False, pin=False):
+def overlap_profile(field, log, active, misses):
+    field(f"OVERLAP_ENABLED={int(active)}$")
+    if not active:
+        require("OVERLAP_STATS " not in log, "unexpected asynchronous transfers")
+        return None
+    stats = tuple(map(int, field(r"OVERLAP_STATS independent=(\d+) fallback=(\d+) "
+                                 r"async_experts=(\d+) serial_experts=(\d+)$")))
+    independent, fallback, queued, serial = stats
+    require(independent + fallback == 5120, "invalid overlap batch count")
+    require(queued + serial == misses and 0 < queued <= 8 * independent and
+            fallback <= serial <= 8 * fallback, "invalid overlap transfer count")
+    return stats
+
+
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False):
+    pin = pin or overlap
+    overlap_stats = []
     moe = moe or shadow or pin
     moe_times = [[], []]
     ids = (run / "tokens.ids").read_text().split()
@@ -116,8 +132,14 @@ def summarize(run, moe=False, shadow=False, pin=False):
                 samples.append(values)
             label = ("SHADOW" if shadow else "EVENTS") if timed else "CONTROL"
         if pin:
-            ms = pin_profile(field, timed)
-            label = "PINNED" if timed else "PAGEABLE"
+            ms = pin_profile(field, overlap or timed)
+            if overlap:
+                stats = overlap_profile(field, log, timed, int(cache[2]))
+                if timed:
+                    overlap_stats.append(stats)
+                label = "OVERLAP" if timed else "SERIAL"
+            else:
+                label = "PINNED" if timed else "PAGEABLE"
             if i:
                 moe_times[int(timed)].append(ms)
                 print(f"{label} moe_ms_pos={ms:.5f}")
@@ -125,10 +147,20 @@ def summarize(run, moe=False, shadow=False, pin=False):
             steps[int(timed)].append(step)
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
+    if overlap:
+        require(len(overlap_stats) == 2 and overlap_stats[0] == overlap_stats[1],
+                "different transfer schedules")
     a, b = map(statistics.mean, steps)
     print("RESIDUAL_BIT_EXACT=PASS checks=10240 FULL_LOGITS_BIT_EXACT=PASS passes=5")
     if moe:
-        if pin:
+        if overlap:
+            ma, mb = map(statistics.mean, moe_times)
+            independent, fallback, queued, serial = overlap_stats[0]
+            print(f"OVERLAP_ABBA serial_pos_s={128/a:.4f} overlap_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                  f"serial_moe_ms_pos={ma:.5f} overlap_moe_ms_pos={mb:.5f} saved_ms_pos={(a-b)*1000/128:.5f}")
+            print(f"OVERLAP_BATCHES independent={independent} fallback={fallback} "
+                  f"async_experts={queued} serial_experts={serial}")
+        elif pin:
             ma, mb = map(statistics.mean, moe_times)
             print(f"PIN_ABBA pageable_pos_s={128/a:.4f} pinned_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
                   f"pageable_moe_ms_pos={ma:.5f} pinned_moe_ms_pos={mb:.5f}")
@@ -153,4 +185,5 @@ def summarize(run, moe=False, shadow=False, pin=False):
 
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
-    summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin")
+    summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
+              overlap=mode == "overlap")

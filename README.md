@@ -6,9 +6,9 @@
 
 **Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe currently replays 128 fixed positions. Its throughput excludes output writing and token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
 
-## Current experiment · V7.1
+## Current experiment · V7.2
 
-[Compare pageable and pinned routed experts](docs/QWEN4_PINNING.md) before overlapping transfers with computation. The next cache policy will rank experts by expected time saved per MiB while preserving all eight routing decisions.
+[Test concurrent PCIe uploads and expert computation](docs/QWEN4_OVERLAP.md) with the same pinned weights and cache budget. [V7.1](docs/QWEN4_PINNING.md) isolates the effect of host registration.
 
 [Historical Ornith instructions](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.md) describe the previous model and server.
 

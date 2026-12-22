@@ -6,9 +6,9 @@
 
 **Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA rejoue actuellement 128 positions imposées. Son débit exclut l’écriture des sorties et le choix du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
 
-## Expérience en cours · V7.1
+## Expérience en cours · V7.2
 
-[Comparer les experts en mémoire ordinaire et épinglée](docs/QWEN4_PINNING.md) avant de superposer transferts et calcul. La prochaine politique de cache classera les experts par temps économisé par Mio en conservant les huit choix du routeur.
+[Tester le calcul des experts pendant les copies PCIe](docs/QWEN4_OVERLAP.md) à mémoire épinglée et cache identiques. [V7.1](docs/QWEN4_PINNING.md) reste disponible pour isoler l’effet de l’épinglage.
 
 [Ancien guide Ornith](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.fr.md) pour le modèle et le serveur précédents.
 
