@@ -1,3 +1,4 @@
+#include "strata/qwen4/batch_cache_index.hpp"
 #include "strata/qwen4/expert_schedule.hpp"
 #include "strata/qwen4/cuda_expert_bridge.hpp"
 #include "strata/qwen4/expert_cache_index.hpp"
@@ -297,6 +298,7 @@ struct TransferQueue {
 struct CudaExpertCache::Impl {
     size_t budget,bytes;
     ExpertCacheIndex index;
+    std::unique_ptr<BatchCacheIndex> batch_cache;
     Device<uint8_t> arena,packed_input{expert_cuda_detail::N/256*292},packed_hidden{expert_cuda_detail::F/256*292};
     Device<float> input{expert_cuda_detail::N},gate{expert_cuda_detail::F},up{expert_cuda_detail::F},hidden{expert_cuda_detail::F},output{expert_cuda_detail::K*expert_cuda_detail::N};
     ExpertCodebooks books;
@@ -323,19 +325,32 @@ struct CudaExpertCache::Impl {
         // readers and their upload dependencies have therefore retired.
         launch_pack(15,input.p,N,packed_input.p);
         ExpertSchedule plan;
+        std::array<unsigned,K> selected{};
+        size_t payload=0;
         std::array<size_t,K> rg{},ru{},rd{};
         std::set<unsigned> ids;
         miss_mask=0;
         for(size_t j=0;j<K;++j){
             const auto& e=experts[j];
-            if(e.id>=256||!ids.insert(e.id).second)throw std::runtime_error("invalid expert id");
+            if(!batch_cache&&(e.id>=256||!ids.insert(e.id).second))throw std::runtime_error("invalid expert id");
             rg[j]=row(e.gate,N,F);
             ru[j]=row(e.up,N,F);
             rd[j]=row(e.down,F,N);
             const size_t n=e.gate.bytes+e.up.bytes+e.down.bytes;
+            if(batch_cache){
+                if(j&&payload!=n)throw std::runtime_error("mixed expert sizes in one layer");
+                payload=n;
+                selected[j]=e.id;
+                continue;
+            }
             const auto slot=index.access(layer*256+e.id,n);
             plan.slots[j]={slot.offset,n,slot.hit};
             if(!slot.hit)miss_mask|=1u<<j;
+        }
+        if(batch_cache){
+            plan=batch_cache->access(layer,selected,payload);
+            if(!plan.independent())throw std::logic_error("overlapping batch cache slots");
+            for(size_t j=0;j<K;++j)if(!plan.slots[j].hit)miss_mask|=1u<<j;
         }
         auto upload=[&](size_t j,bool async){
             const auto& e=experts[j];
@@ -464,6 +479,11 @@ void CudaExpertCache::enable_overlap(bool grouped){
     p->queue->init();
     if(grouped)p->queue->grouped=std::make_unique<GroupedExperts>();
 }
+void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes){
+    if(!p->queue||!p->queue->grouped||p->layers||p->batch_cache)
+        throw std::runtime_error("batch cache requires fresh grouped MoE");
+    p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes);
+}
 void CudaExpertCache::enable_moe_timing(){
     if(!p->resident||p->layers||p->timing||p->queue)throw std::runtime_error("expected a fresh resident MoE");
     p->timing=std::make_unique<expert_cuda_detail::MoeTiming>();
@@ -535,14 +555,16 @@ std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<Cuda
 }
 void CudaExpertCache::report(size_t tokens)const{
     const auto& a=*p;
-    const auto& i=a.index;
-    const uint64_t misses=i.misses+a.staging_misses,miss_bytes=i.miss_bytes+a.staging_bytes;
-    std::cout<<"CUDA_EXPERT_TOTAL budget_mib="<<a.budget<<" layers="<<a.layers
-             <<" hits="<<i.hits<<" misses="<<misses<<" evictions="<<i.evictions
-             <<" hit_bytes="<<i.hit_bytes<<" upload_bytes="<<miss_bytes
-             <<" used_bytes="<<i.used<<" peak_bytes="<<i.peak
-             <<" upload_mib_per_token="<<double(miss_bytes)/expert_cuda_detail::MIB/tokens
-             <<" batch_seconds=";
+    auto counters=[&](const auto& i){
+        const uint64_t misses=i.misses+a.staging_misses,miss_bytes=i.miss_bytes+a.staging_bytes;
+        std::cout<<"CUDA_EXPERT_TOTAL budget_mib="<<a.budget<<" layers="<<a.layers
+                 <<" hits="<<i.hits<<" misses="<<misses<<" evictions="<<i.evictions
+                 <<" hit_bytes="<<i.hit_bytes<<" upload_bytes="<<miss_bytes
+                 <<" used_bytes="<<i.used<<" peak_bytes="<<i.peak
+                 <<" upload_mib_per_token="<<double(miss_bytes)/expert_cuda_detail::MIB/tokens
+                 <<" batch_seconds=";
+    };
+    if(a.batch_cache)counters(*a.batch_cache);else counters(a.index);
     if(a.resident)std::cout<<"not_isolated";else std::cout<<a.seconds;
     std::cout<<std::endl;
     if(a.queue)std::cout<<"OVERLAP_STATS independent="<<a.queue->independent

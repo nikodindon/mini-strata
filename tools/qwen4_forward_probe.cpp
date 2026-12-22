@@ -879,7 +879,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool grouped=mode&&std::string(mode)=="GROUPED";
+        const bool batch=mode&&std::string(mode)=="BATCH";
+        const bool grouped=batch||(mode&&std::string(mode)=="GROUPED");
         const bool overlap=grouped||(mode&&std::string(mode)=="OVERLAP");
         const bool pin_mode=overlap||(mode&&std::string(mode)=="PIN");
         const bool breakdown=pin_mode||shadow_mode||(mode&&std::string(mode)=="MOE");
@@ -894,13 +895,22 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
 #endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
         Resident r(g,policy=="BOTH_F32",pin_mode);
+        std::array<size_t,L> payloads{};
+        if(grouped&&(batch||std::getenv("STRATA_Q4_EXPORT_ROUTES"))){
+            for(size_t layer=0;layer<L;++layer){
+                const auto p="blk."+std::to_string(layer)+".";
+                payloads[layer]=r.expert(p+"ffn_gate_exps.weight",N,F,0).bytes+
+                    r.expert(p+"ffn_up_exps.weight",N,F,0).bytes+
+                    r.expert(p+"ffn_down_exps.weight",F,N,0).bytes;
+            }
+        }
         auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false,ResidualMode residual=ResidualMode::Default,bool timed=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
@@ -922,7 +932,8 @@ int main(int argc,char** argv) {
                 if(pin_mode){
                     const bool pinned=overlap||timed;
                     if(overlap)std::cout<<"OVERLAP_ENABLED="<<int(grouped||timed)<<std::endl;
-                    if(grouped)std::cout<<"GROUPED_ENABLED="<<int(timed)<<std::endl;
+                    if(grouped)std::cout<<"GROUPED_ENABLED="<<int(batch||timed)<<std::endl;
+                    if(batch)std::cout<<"BATCH_CACHE_ENABLED="<<int(timed)<<std::endl;
                     std::cout<<"PINNED_EXPERTS tensors="<<(pinned?120:0)
                              <<" bytes="<<(pinned?routed_bytes:0)<<std::endl;
                     std::ifstream mem("/proc/meminfo");
@@ -934,7 +945,8 @@ int main(int argc,char** argv) {
                 routes.reserve(ids.size()*40*8);
                 f.route_log=&routes;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
-                if(overlap&&(grouped||timed))f.gpu_experts->enable_overlap(grouped&&timed);
+                if(overlap&&(grouped||timed))f.gpu_experts->enable_overlap(grouped&&(batch||timed));
+                if(batch&&timed)f.gpu_experts->enable_batch_cache(payloads);
                 if(shadow_mode){
                     f.masks=&miss_masks;
                     f.record_masks=residual==ResidualMode::Verify;
@@ -1084,16 +1096,12 @@ int main(int argc,char** argv) {
             if(overlap)registration.release();
             // The five ordered sequences have already been compared in memory.
             // Export outside timing, without tokens, logits or model weights.
-            if(grouped&&std::getenv("STRATA_Q4_EXPORT_ROUTES")){
+            if(batch||(grouped&&std::getenv("STRATA_Q4_EXPORT_ROUTES"))){
                 const auto file=base+".routes";
                 if(std::ifstream(file).good())throw std::runtime_error("route file exists");
                 std::ofstream out(file,std::ios::binary);
                 out.write("Q4ROUTE1",8);
-                for(size_t layer=0;layer<L;++layer){
-                    const auto p="blk."+std::to_string(layer)+".";
-                    const size_t size=r.expert(p+"ffn_gate_exps.weight",N,F,0).bytes+
-                        r.expert(p+"ffn_up_exps.weight",N,F,0).bytes+
-                        r.expert(p+"ffn_down_exps.weight",F,N,0).bytes;
+                for(const size_t size:payloads){
                     for(unsigned shift=0;shift<32;shift+=8)out.put(char((size>>shift)&255));
                 }
                 for(unsigned id:reference_routes){

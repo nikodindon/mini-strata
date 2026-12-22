@@ -93,7 +93,28 @@ def grouped_profile(field, log, active, transfers):
     return stats
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False):
+def check_batch(run, counters, transfers, groups):
+    from qwen4_cache_replay import MIB, batch_replay, expected_counts, load, replay
+    sizes, rows, _ = load(run / "native.f32.routes", 128, None)
+    budget = counters[0][0]*MIB
+    control = replay(rows, sizes, "global_lru", budget, 32)
+    candidate = batch_replay(rows, sizes, budget, 32)
+    for i, counts in enumerate(counters):
+        active = i in (2,3)
+        expected = candidate if active else control
+        require(counts == expected_counts(expected), f"pass {i}: cache replay mismatch")
+        if active:
+            require(transfers[i][1] == 0 and groups[i][0] == candidate["waves"],
+                    "batch fallback or wrong wave count")
+        ref = 2 if active else 0
+        require(transfers[i] == transfers[ref] and groups[i] == groups[ref],
+                "different schedules within a cache policy")
+    return control, candidate
+
+
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False):
+    grouped = grouped or batch
+    counters = []
     overlap = overlap or grouped
     group_stats = []
     pin = pin or overlap
@@ -145,7 +166,12 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                 values = shadow_profile(field, log, timed, int(cache[2]))
             if reference is None:
                 reference = cache
-            require(cache == reference, "cache activity differs between passes")
+            if batch:
+                field(f"BATCH_CACHE_ENABLED={int(timed)}$")
+                used, peak = field(r"CUDA_EXPERT_TOTAL .* used_bytes=(\d+) peak_bytes=(\d+) ")
+                counters.append(tuple(map(int, (cache[0], 5120, *cache[1:], used, peak))))
+            else:
+                require(cache == reference, "cache activity differs between passes")
             if timed:
                 samples.append(values)
             label = ("SHADOW" if shadow else "EVENTS") if timed else "CONTROL"
@@ -156,10 +182,13 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                 if grouped or timed:
                     overlap_stats.append(stats)
                 if grouped:
-                    group = grouped_profile(field, log, timed, stats)
-                    if timed:
+                    group = grouped_profile(field, log, batch or timed, stats)
+                    if batch or timed:
                         group_stats.append(group)
-                    label = "GROUPED" if timed else "OVERLAP"
+                    if batch:
+                        label = "BATCH" if timed else "GLOBAL_LRU"
+                    else:
+                        label = "GROUPED" if timed else "OVERLAP"
                 else:
                     label = "OVERLAP" if timed else "SERIAL"
             else:
@@ -171,13 +200,27 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
             steps[int(timed)].append(step)
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
-    if overlap:
+    if batch:
+        policies = check_batch(run, counters, overlap_stats, group_stats)
+    if overlap and not batch:
         require(len(overlap_stats) == (5 if grouped else 2) and len(set(overlap_stats)) == 1,
                 "different transfer schedules")
-    if grouped:
+    if grouped and not batch:
         require(len(group_stats) == 2 and group_stats[0] == group_stats[1], "different grouped schedules")
     a, b = map(statistics.mean, steps)
     print("RESIDUAL_BIT_EXACT=PASS checks=10240 FULL_LOGITS_BIT_EXACT=PASS passes=5")
+    if batch:
+        ma, mb = map(statistics.mean, moe_times)
+        print("ORDERED_ROUTES=PASS CACHE_REPLAY=PASS passes=5")
+        for policy, idx in zip(policies, (0, 2)):
+            full, tail = policy["full"], policy["evaluation"]
+            print(f"CACHE policy={policy['policy']} hits={full['hits']} misses={full['misses']} "
+                  f"evictions={full['evictions']} upload_mib_pos={full['upload_mib_pos']:.3f} "
+                  f"eval_mib_pos={tail['upload_mib_pos']:.3f} eval_p95_mib={tail['p95_mib_pos']:.3f} "
+                  f"waves={group_stats[idx][0]} fallback={overlap_stats[idx][1]}")
+        print(f"BATCH_ABBA global_pos_s={128/a:.4f} batch_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+              f"global_moe_ms_pos={ma:.5f} batch_moe_ms_pos={mb:.5f} saved_ms_pos={(a-b)*1000/128:.5f}")
+        return
     if moe:
         if overlap:
             ma, mb = map(statistics.mean, moe_times)
@@ -219,4 +262,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch")

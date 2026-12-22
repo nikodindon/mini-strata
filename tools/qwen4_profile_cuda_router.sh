@@ -2,7 +2,7 @@
 # Fixed-token paired serial vs warp-parallel router; both resident CUDA MoE.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB] [router|residual|moe|shadow|pin|overlap|grouped|cache]}")
+MODEL=$(realpath "${1:?usage: bash tools/qwen4_profile_cuda_router.sh MODEL LLAMA REF [CACHE_MIB] [router|residual|moe|shadow|pin|overlap|grouped|cache|batch]}")
 LLAMA=$(realpath "${2:?missing llama checkout}")
 REF=$(realpath -e "${3:?missing reference directory}") || {
   echo "Run inside mini-strata-qwen4 with the existing text128 reference directory." >&2
@@ -10,7 +10,7 @@ REF=$(realpath -e "${3:?missing reference directory}") || {
 }
 BUDGET=${4:-1024}
 MODE=${5:-router}
-[[ "$MODE" == router || "$MODE" == residual || "$MODE" == moe || "$MODE" == shadow || "$MODE" == pin || "$MODE" == overlap || "$MODE" == grouped || "$MODE" == cache ]] || exit 2
+[[ "$MODE" == router || "$MODE" == residual || "$MODE" == moe || "$MODE" == shadow || "$MODE" == pin || "$MODE" == overlap || "$MODE" == grouped || "$MODE" == cache || "$MODE" == batch ]] || exit 2
 unset STRATA_Q4_RESIDUAL STRATA_Q4_EXPORT_ROUTES
 if [[ "$MODE" == cache ]]; then
   export STRATA_Q4_EXPORT_ROUTES=1
@@ -18,6 +18,10 @@ fi
 [[ "$BUDGET" =~ ^[1-9][0-9]{0,3}$ ]] && (( BUDGET <= 2048 )) || { echo "cache must be 1..2048 MiB" >&2; exit 2; }
 if [[ "$MODE" == cache ]] && (( BUDGET < 64 )); then
   echo "cache replay requires at least 64 MiB" >&2
+  exit 2
+fi
+if [[ "$MODE" == batch ]] && (( BUDGET < 327 )); then
+  echo "batch cache needs at least 327 MiB for IQ2_M" >&2
   exit 2
 fi
 test -r "$MODEL"
@@ -72,6 +76,8 @@ if [[ "$MODE" != router ]]; then
       -L"$LIBDIR" -lggml-cpu -lggml-base -o "$RUN/test-miss"
     "$RUN/test-miss" | tee -a "$RUN/cpu.log"
     export STRATA_Q4_RESIDUAL=SHADOW STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
+  elif [[ "$MODE" == batch ]]; then
+    export STRATA_Q4_RESIDUAL=BATCH STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
   elif [[ "$MODE" == grouped || "$MODE" == cache ]]; then
     export STRATA_Q4_RESIDUAL=GROUPED STRATA_Q4_PAIRED_ROUTER_OUTPUT="$RUN/control.f32"
   elif [[ "$MODE" == overlap ]]; then

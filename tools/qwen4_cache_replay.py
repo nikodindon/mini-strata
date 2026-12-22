@@ -185,6 +185,46 @@ def replay(rows, sizes, policy, budget, warm, costs=None):
         pressure = [0.875*old+0.125*(0.5+min(2, n/mean)/2) for old,n in zip(pressure, missed)]
         results.append((hits, missed, sum(c.evict for c in caches), sum(c.bypass for c in caches)))
 
+    return rollup(results, sizes, policy, budget, warm, sum(c.staging for c in caches),
+                  sum(c.used for c in caches), caches[0].peak if len(caches)==1 else None)
+
+
+def batch_replay(rows, sizes, budget, warm):
+    """Independent model of the fixed-slot, top-eight-aware CUDA cache."""
+    count = min(EXPERTS, budget//sum(sizes.values()))
+    if count < TOPK or not 0 <= warm < len(rows):
+        raise ValueError("insufficient batch cache or invalid split")
+    remaining = budget-count*sum(sizes.values())
+    capacity = [count]*LAYERS
+    for layer in sorted(sizes, key=lambda i:(sizes[i],i)):
+        if count < EXPERTS and remaining >= sizes[layer]:
+            capacity[layer] += 1
+            remaining -= sizes[layer]
+    recent = [[] for _ in capacity]
+    evictions = waves = 0
+    results = []
+    for row in rows:
+        hits = 0
+        missed = []
+        for i in range(LAYERS):
+            ids = [e for _,e in row[i*TOPK:(i+1)*TOPK]]
+            old = recent[i]
+            resident = [e for e in ids if e in old]
+            missing = [e for e in ids if e not in old]
+            combined = resident + missing + [e for e in old if e not in ids]
+            recent[i] = combined[:capacity[i]]
+            evictions += len(combined)-len(recent[i])
+            hits += len(resident)
+            missed.append(len(missing)*sizes[i])
+            waves += bool(resident) + (len(missing)+1)//2
+        results.append((hits,missed,evictions,0))
+    used = sum(len(c)*sizes[i] for i,c in enumerate(recent))
+    result = rollup(results, sizes, "batch", budget, warm, 0, used, used)
+    result.update(waves=waves, slots=capacity)
+    return result
+
+
+def rollup(results, sizes, policy, budget, warm, staging, used, peak):
     def window(start):
         part = results[start:]
         count = len(part)
@@ -199,17 +239,20 @@ def replay(rows, sizes, policy, budget, warm, costs=None):
                     evictions=part[-1][2]-(results[start-1][2] if start else 0),
                     bypass=part[-1][3]-(results[start-1][3] if start else 0),
                     layer_upload_bytes=layer_bytes)
-    return dict(policy=policy, budget_bytes=budget, staging_bytes=sum(c.staging for c in caches),
-                final_bytes=sum(c.used for c in caches),
-                global_peak_bytes=caches[0].peak if len(caches)==1 else None, full=window(0), evaluation=window(warm))
+    return dict(policy=policy, budget_bytes=budget, staging_bytes=staging,
+                final_bytes=used, global_peak_bytes=peak, full=window(0), evaluation=window(warm))
+
+
+def expected_counts(result):
+    actual = result["full"]
+    return (result["budget_bytes"]//MIB, actual["positions"]*LAYERS, actual["hits"],
+                actual["misses"], actual["evictions"], actual["hit_bytes"], actual["upload_bytes"],
+                result["final_bytes"], result["global_peak_bytes"])
 
 
 def verify(log, result):
     text = log.read_text()
-    actual = result["full"]
-    expected = (result["budget_bytes"]//MIB, actual["positions"]*LAYERS, actual["hits"],
-                actual["misses"], actual["evictions"], actual["hit_bytes"], actual["upload_bytes"],
-                result["final_bytes"], result["global_peak_bytes"])
+    expected = expected_counts(result)
     matches = re.findall(r"^CUDA_EXPERT_TOTAL budget_mib=(\d+) layers=(\d+) hits=(\d+) misses=(\d+) "
                          r"evictions=(\d+) hit_bytes=(\d+) upload_bytes=(\d+) used_bytes=(\d+) peak_bytes=(\d+) ", text, re.M)
     if len(matches) != 5 or any(tuple(map(int, row)) != expected for row in matches):
@@ -277,6 +320,8 @@ def main():
                 report["verified"] = True
                 print("NATIVE_LRU_COUNTERS=PASS passes=5")
             results.append(result)
+        if mib*MIB >= TOPK*sum(sizes.values()):
+            results.append(batch_replay(rows, sizes, mib*MIB, args.warm))
         report["results"].extend(results)
         full = results[0]["full"]
         print(f"LRU_FULL budget_mib={mib} hits={full['hits']} misses={full['misses']} "

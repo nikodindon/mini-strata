@@ -35,6 +35,8 @@ Une trace Q4TRACE1 existante est aussi utilisable avec les tailles lues dans l�
 python3 tools/qwen4_cache_replay.py "$REF/llama.f32.trace" --model "$MODEL" --budgets 768 1024 1280
 ```
 
+Depuis [V7.4b](QWEN4_BATCH_CACHE.md), une septième ligne `batch` apparaît si le budget permet huit places par couche. Les six stratégies initiales restent disponibles.
+
 ## Les politiques
 
 Le simulateur alloue chaque triplet Gate/Up/Down dans le plus petit espace libre suffisant, à l’adresse la plus basse en cas d’égalité. Les espaces adjacents sont fusionnés à la libération. Les entrées sélectionnées par le routeur sont toujours exécutées. Le transit compte comme un transfert.
