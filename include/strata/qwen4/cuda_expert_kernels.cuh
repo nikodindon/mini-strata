@@ -15,13 +15,11 @@ struct ExpertCodebooks {
 };
 
 template<int TYPE>
-__global__ void expert_dot(const uint8_t* weights,const uint8_t* activation,
-                           int width,int rows,size_t stride,float* out,
-                           const uint64_t* grid2,const uint32_t* grid3){
+__device__ __forceinline__ float expert_row(const uint8_t* weights,const uint8_t* activation,
+                                           int width,int row,size_t stride,
+                                           const uint64_t* grid2,const uint32_t* grid3){
     constexpr int B=TYPE==22?82:TYPE==21?110:136;
     const int lane=threadIdx.x&31;
-    const int row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
-    if(row>=rows)return;
     const auto* w=weights+size_t(row)*stride;
     const int i=lane*8;
     float sum=0;
@@ -74,6 +72,17 @@ __global__ void expert_dot(const uint8_t* weights,const uint8_t* activation,
         sum+=(f16(p)*f32(a))*scale*float(dot);
     }
     for(int delta=16;delta;delta/=2)sum+=__shfl_down_sync(0xffffffffu,sum,delta);
+    return sum;
+}
+
+template<int TYPE>
+__global__ void expert_dot(const uint8_t* weights,const uint8_t* activation,
+                           int width,int rows,size_t stride,float* out,
+                           const uint64_t* grid2,const uint32_t* grid3){
+    const int row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    if(row>=rows)return;
+    const int lane=threadIdx.x&31;
+    const float sum=expert_row<TYPE>(weights,activation,width,row,stride,grid2,grid3);
     if(lane==0)out[row]=sum;
 }
 

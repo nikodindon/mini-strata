@@ -44,7 +44,7 @@ public:
     std::vector<float> finish(unsigned layer,const std::vector<CudaExpertView>& experts,
                               float clamp,float shared_clamp);
     void enable_moe_timing();
-    void enable_overlap();
+    void enable_overlap(bool grouped=false);
     unsigned last_miss_mask()const;
     void read_routed(std::vector<float>& rows)const;
     void prepare_shadow_upload();

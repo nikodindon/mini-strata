@@ -1,7 +1,7 @@
 #include "strata/qwen4/expert_schedule.hpp"
 #include "strata/qwen4/cuda_expert_bridge.hpp"
 #include "strata/qwen4/expert_cache_index.hpp"
-#include "strata/qwen4/cuda_expert_kernels.cuh"
+#include "strata/qwen4/cuda_grouped_experts.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -278,6 +278,7 @@ struct ResidentMoe {
 }
 namespace expert_cuda_detail {
 struct TransferQueue {
+    std::unique_ptr<GroupedExperts> grouped;
     cudaStream_t stream=nullptr;
     std::array<cudaEvent_t,K> ready{};
     uint64_t independent=0,fallback=0,async_copies=0,serial_copies=0;
@@ -336,7 +337,7 @@ struct CudaExpertCache::Impl {
             plan.slots[j]={slot.offset,n,slot.hit};
             if(!slot.hit)miss_mask|=1u<<j;
         }
-        const bool ok=plan.submit([&](size_t j,bool async){
+        auto upload=[&](size_t j,bool async){
             const auto& e=experts[j];
             auto* g=arena.p+plan.slots[j].offset;
             auto* u=g+e.gate.bytes;
@@ -349,7 +350,26 @@ struct CudaExpertCache::Impl {
                 check(cudaEventRecord(queue->ready[j],stream));
                 ++queue->async_copies;
             }else ++queue->serial_copies;
-        },[&](size_t j,bool wait){
+        };
+        if(queue->grouped&&plan.independent()){
+            for(size_t j=0;j<K;++j)if(!plan.slots[j].hit)upload(j,true);
+            plan.waves([&](const auto& lanes,unsigned count,bool wait){
+                // All uploads use one FIFO. The final event covers this wave.
+                if(wait)check(cudaStreamWaitEvent(0,queue->ready[lanes[count-1]],0));
+                GroupedViews batch{};
+                for(unsigned i=0;i<count;++i){
+                    const auto j=lanes[i];
+                    const auto& e=experts[j];
+                    const auto* g=arena.p+plan.slots[j].offset;
+                    const auto* u=g+e.gate.bytes;
+                    batch.view[i]={g,u,u+e.up.bytes,e.gate.type,e.up.type,e.down.type,j};
+                }
+                queue->grouped->run(batch,count,packed_input.p,output.p,books,clamp);
+            });
+            ++queue->independent;
+            return;
+        }
+        const bool ok=plan.submit(upload,[&](size_t j,bool wait){
             if(wait)check(cudaStreamWaitEvent(0,queue->ready[j],0));
             const auto& e=experts[j];
             auto* g=arena.p+plan.slots[j].offset;
@@ -437,11 +457,12 @@ void CudaExpertCache::upload_shadow(const std::vector<float>& rows){
     check(cudaMemcpy(p->shadow_scratch->p,rows.data(),rows.size()*sizeof(float),cudaMemcpyHostToDevice));
     check(cudaStreamSynchronize(0));
 }
-void CudaExpertCache::enable_overlap(){
+void CudaExpertCache::enable_overlap(bool grouped){
     if(!p->resident||!p->budget||p->layers||p->timing||p->queue)
         throw std::runtime_error("overlap requires fresh cached resident MoE");
     p->queue=std::make_unique<expert_cuda_detail::TransferQueue>();
     p->queue->init();
+    if(grouped)p->queue->grouped=std::make_unique<GroupedExperts>();
 }
 void CudaExpertCache::enable_moe_timing(){
     if(!p->resident||p->layers||p->timing||p->queue)throw std::runtime_error("expected a fresh resident MoE");
@@ -527,6 +548,11 @@ void CudaExpertCache::report(size_t tokens)const{
     if(a.queue)std::cout<<"OVERLAP_STATS independent="<<a.queue->independent
         <<" fallback="<<a.queue->fallback<<" async_experts="<<a.queue->async_copies
         <<" serial_experts="<<a.queue->serial_copies<<std::endl;
+    if(a.queue&&a.queue->grouped){
+        const auto& group=*a.queue->grouped;
+        std::cout<<"GROUPED_STATS waves="<<group.waves<<" experts="<<group.experts
+                 <<" routed_launches="<<3*group.waves+40*a.queue->fallback<<std::endl;
+    }
     if(a.timing)a.timing->report();
     if(a.resident)std::cout<<"CUDA_MOE_TOTAL calls="<<a.resident->calls
         <<" route_seconds="<<a.resident->route_seconds<<" finish_seconds="<<a.resident->finish_seconds

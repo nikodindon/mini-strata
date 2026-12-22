@@ -17,6 +17,20 @@ int main(){
             if(plan.slots[j].hit)expected.push_back(j);
         }
         for(size_t j=0;j<8;++j)if(!plan.slots[j].hit)expected.push_back(j);
+        std::vector<size_t> wave_order;
+        unsigned hit_waves=0,miss_waves=0;
+        plan.waves([&](const auto& lanes,unsigned n,bool wait){
+            assert(n>0&&n<=(wait?2u:8u));
+            if(wait)++miss_waves;
+            else {assert(!miss_waves);++hit_waves;}
+            for(unsigned k=0;k<n;++k){
+                assert(plan.slots[lanes[k]].hit!=wait);
+                wave_order.push_back(lanes[k]);
+            }
+        });
+        assert(wave_order==expected);
+        assert(hit_waves==unsigned(mask!=0));
+        assert(miss_waves==(9u-__builtin_popcount(mask))/2);
         unsigned pending=0;
         bool ok=plan.submit([&](size_t j,bool async){
             assert(async&&actual.empty()&&!plan.slots[j].hit);

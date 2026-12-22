@@ -77,7 +77,25 @@ def overlap_profile(field, log, active, misses):
     return stats
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False):
+def grouped_profile(field, log, active, transfers):
+    field(f"GROUPED_ENABLED={int(active)}$")
+    if not active:
+        require("GROUPED_STATS " not in log, "unexpected grouped computation")
+        return None
+    stats = tuple(map(int, field(r"GROUPED_STATS waves=(\d+) experts=(\d+) routed_launches=(\d+)$")))
+    waves, experts, launches = stats
+    independent, fallback, queued, _ = transfers
+    require(experts == independent * 8 and independent > 0, "wrong grouped expert count")
+    # At most one resident wave plus four pairs. An all-miss layer needs four waves.
+    require(max(independent, (queued+1)//2) <= waves <= min(independent*5, independent+queued),
+            "wrong wave count")
+    require(launches == 3*waves + 40*fallback, "wrong routed launch count")
+    return stats
+
+
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False):
+    overlap = overlap or grouped
+    group_stats = []
     pin = pin or overlap
     overlap_stats = []
     moe = moe or shadow or pin
@@ -134,10 +152,16 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False):
         if pin:
             ms = pin_profile(field, overlap or timed)
             if overlap:
-                stats = overlap_profile(field, log, timed, int(cache[2]))
-                if timed:
+                stats = overlap_profile(field, log, grouped or timed, int(cache[2]))
+                if grouped or timed:
                     overlap_stats.append(stats)
-                label = "OVERLAP" if timed else "SERIAL"
+                if grouped:
+                    group = grouped_profile(field, log, timed, stats)
+                    if timed:
+                        group_stats.append(group)
+                    label = "GROUPED" if timed else "OVERLAP"
+                else:
+                    label = "OVERLAP" if timed else "SERIAL"
             else:
                 label = "PINNED" if timed else "PAGEABLE"
             if i:
@@ -148,16 +172,25 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False):
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
     if overlap:
-        require(len(overlap_stats) == 2 and overlap_stats[0] == overlap_stats[1],
+        require(len(overlap_stats) == (5 if grouped else 2) and len(set(overlap_stats)) == 1,
                 "different transfer schedules")
+    if grouped:
+        require(len(group_stats) == 2 and group_stats[0] == group_stats[1], "different grouped schedules")
     a, b = map(statistics.mean, steps)
     print("RESIDUAL_BIT_EXACT=PASS checks=10240 FULL_LOGITS_BIT_EXACT=PASS passes=5")
     if moe:
         if overlap:
             ma, mb = map(statistics.mean, moe_times)
             independent, fallback, queued, serial = overlap_stats[0]
-            print(f"OVERLAP_ABBA serial_pos_s={128/a:.4f} overlap_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
-                  f"serial_moe_ms_pos={ma:.5f} overlap_moe_ms_pos={mb:.5f} saved_ms_pos={(a-b)*1000/128:.5f}")
+            if grouped:
+                waves, experts, launches = group_stats[0]
+                print(f"GROUPED_ABBA overlap_pos_s={128/a:.4f} grouped_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                      f"overlap_moe_ms_pos={ma:.5f} grouped_moe_ms_pos={mb:.5f} saved_ms_pos={(a-b)*1000/128:.5f}")
+                print(f"GROUPED_KERNELS waves={waves} experts={experts} baseline_launches=204800 "
+                      f"routed_launches={launches} reduction_pct={100*(1-launches/204800):.2f}")
+            else:
+                print(f"OVERLAP_ABBA serial_pos_s={128/a:.4f} overlap_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                      f"serial_moe_ms_pos={ma:.5f} overlap_moe_ms_pos={mb:.5f} saved_ms_pos={(a-b)*1000/128:.5f}")
             print(f"OVERLAP_BATCHES independent={independent} fallback={fallback} "
                   f"async_experts={queued} serial_experts={serial}")
         elif pin:
@@ -186,4 +219,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False):
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap")
+              overlap=mode == "overlap", grouped=mode == "grouped")
