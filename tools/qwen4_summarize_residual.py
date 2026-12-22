@@ -93,26 +93,32 @@ def grouped_profile(field, log, active, transfers):
     return stats
 
 
-def check_batch(run, counters, transfers, groups):
+def check_batch(run, counters, transfers, groups, shared_moves=None):
     from qwen4_cache_replay import MIB, batch_replay, expected_counts, load, replay
     sizes, rows, _ = load(run / "native.f32.routes", 128, None)
     budget = counters[0][0]*MIB
-    control = replay(rows, sizes, "global_lru", budget, 32)
     candidate = batch_replay(rows, sizes, budget, 32)
+    shared = shared_moves is not None
+    control = candidate if shared else replay(rows, sizes, "global_lru", budget, 32)
+    if shared:
+        moved = candidate["miss_groups"]
+        require(moved > 0 and shared_moves == [0,0,moved,moved,0], "wrong shared scheduling count")
     for i, counts in enumerate(counters):
         active = i in (2,3)
         expected = candidate if active else control
         require(counts == expected_counts(expected), f"pass {i}: cache replay mismatch")
-        if active:
+        if active or shared:
             require(transfers[i][1] == 0 and groups[i][0] == candidate["waves"],
                     "batch fallback or wrong wave count")
-        ref = 2 if active else 0
+        ref = 2 if active and not shared else 0
         require(transfers[i] == transfers[ref] and groups[i] == groups[ref],
                 "different schedules within a cache policy")
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False):
+    shared_moves = [] if shared else None
+    batch = batch or shared
     grouped = grouped or batch
     counters = []
     overlap = overlap or grouped
@@ -167,7 +173,10 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
             if reference is None:
                 reference = cache
             if batch:
-                field(f"BATCH_CACHE_ENABLED={int(timed)}$")
+                field(f"BATCH_CACHE_ENABLED={int(shared or timed)}$")
+                if shared:
+                    field(f"EARLY_SHARED_ENABLED={int(timed)}$")
+                    shared_moves.append(int(field(r"SHARED_SCHEDULE calls=5120 before_wait=(\d+)$")))
                 used, peak = field(r"CUDA_EXPERT_TOTAL .* used_bytes=(\d+) peak_bytes=(\d+) ")
                 counters.append(tuple(map(int, (cache[0], 5120, *cache[1:], used, peak))))
             else:
@@ -185,7 +194,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if batch:
+                    if shared:
+                        label = "EARLY_SHARED" if timed else "BATCH"
+                    elif batch:
                         label = "BATCH" if timed else "GLOBAL_LRU"
                     else:
                         label = "GROUPED" if timed else "OVERLAP"
@@ -201,7 +212,7 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
             print(f"{label} step_pos_s={128/step:.4f} combine_ms_pos={combine:.4f} "
                   f"write_ms_pos={write*1000/128:.4f} argmax_ms_pos={argmax*1000/128:.4f}")
     if batch:
-        policies = check_batch(run, counters, overlap_stats, group_stats)
+        policies = check_batch(run, counters, overlap_stats, group_stats, shared_moves)
     if overlap and not batch:
         require(len(overlap_stats) == (5 if grouped else 2) and len(set(overlap_stats)) == 1,
                 "different transfer schedules")
@@ -212,6 +223,15 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
     if batch:
         ma, mb = map(statistics.mean, moe_times)
         print("ORDERED_ROUTES=PASS CACHE_REPLAY=PASS passes=5")
+        if shared:
+            from qwen4_cache_replay import print_prefetch
+            full = policies[0]["full"]
+            print(f"SHARED_CHECK calls=5120 before_wait={shared_moves[2]} hits={full['hits']} "
+                  f"misses={full['misses']} upload_mib_pos={full['upload_mib_pos']:.3f}")
+            print(f"SHARED_ABBA batch_pos_s={128/a:.4f} early_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                  f"batch_moe_ms_pos={ma:.5f} early_moe_ms_pos={mb:.5f} saved_ms_pos={(a-b)*1000/128:.5f}")
+            print_prefetch(policies[0])
+            return
         for policy, idx in zip(policies, (0, 2)):
             full, tail = policy["full"], policy["evaluation"]
             print(f"CACHE policy={policy['policy']} hits={full['hits']} misses={full['misses']} "
@@ -262,4 +282,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared")

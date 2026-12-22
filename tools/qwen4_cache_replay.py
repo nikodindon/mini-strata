@@ -189,6 +189,50 @@ def replay(rows, sizes, policy, budget, warm, costs=None):
                   sum(c.used for c in caches), caches[0].peak if len(caches)==1 else None)
 
 
+class PrefetchAudit:
+    """One prospective transfer per next layer. Never change cache contents."""
+    def __init__(self):
+        self.transitions = defaultdict(Counter)
+        self.static = defaultdict(Counter)
+        self.stats = {k: Counter(useful=0, wasted=0, resident_selected=0, resident_other=0,
+                                 skipped=0, useful_bytes=0, wasted_bytes=0)
+                      for k in ("top1", "static", "first_absent")}
+
+    def observe(self, training, layer, previous, selected, old, size):
+        context = (layer, previous)
+        if training:
+            self.transitions[context].update(selected)
+            self.static[layer].update(selected)
+            return
+        base = self.static[layer]
+        choices = self.transitions.get(context) or base
+        # Freeze the prefix histogram. At decision time only the preceding
+        # layer and the contents before this access are visible.
+        rank = choices.most_common()
+        candidates = {"top1": rank[0][0], "static": base.most_common(1)[0][0],
+                      "first_absent": next((e for e,_ in rank if e not in old), None)}
+        for name, expert in candidates.items():
+            counts = self.stats[name]
+            if expert is None:
+                counts["skipped"] += 1
+            elif expert in old:
+                counts["resident_selected" if expert in selected else "resident_other"] += 1
+            else:
+                category = "useful" if expert in selected else "wasted"
+                counts[category] += 1
+                counts[category+"_bytes"] += size
+
+
+def print_prefetch(result):
+    positions = result["evaluation"]["positions"]
+    for policy, stats in result["prefetch"].items():
+        print(f"PREFETCH_SIM policy={policy} resident_selected={stats['resident_selected']} "
+              f"resident_other={stats['resident_other']} skipped={stats['skipped']} "
+              f"useful={stats['useful']} wasted={stats['wasted']} "
+              f"eligible_mib_pos={stats['useful_bytes']/MIB/positions:.3f} "
+              f"extra_mib_pos={stats['wasted_bytes']/MIB/positions:.3f}")
+
+
 def batch_replay(rows, sizes, budget, warm):
     """Independent model of the fixed-slot, top-eight-aware CUDA cache."""
     count = min(EXPERTS, budget//sum(sizes.values()))
@@ -201,14 +245,17 @@ def batch_replay(rows, sizes, budget, warm):
             capacity[layer] += 1
             remaining -= sizes[layer]
     recent = [[] for _ in capacity]
-    evictions = waves = 0
+    evictions = waves = miss_groups = 0
+    audit = PrefetchAudit() if warm else None
     results = []
-    for row in rows:
+    for pos,row in enumerate(rows):
         hits = 0
         missed = []
         for i in range(LAYERS):
             ids = [e for _,e in row[i*TOPK:(i+1)*TOPK]]
             old = recent[i]
+            if i and audit:
+                audit.observe(pos < warm, i, row[(i-1)*TOPK][1], ids, old, sizes[i])
             resident = [e for e in ids if e in old]
             missing = [e for e in ids if e not in old]
             combined = resident + missing + [e for e in old if e not in ids]
@@ -216,11 +263,13 @@ def batch_replay(rows, sizes, budget, warm):
             evictions += len(combined)-len(recent[i])
             hits += len(resident)
             missed.append(len(missing)*sizes[i])
+            miss_groups += bool(missing)
             waves += bool(resident) + (len(missing)+1)//2
         results.append((hits,missed,evictions,0))
     used = sum(len(c)*sizes[i] for i,c in enumerate(recent))
     result = rollup(results, sizes, "batch", budget, warm, 0, used, used)
-    result.update(waves=waves, slots=capacity)
+    result.update(waves=waves, slots=capacity, miss_groups=miss_groups,
+                  prefetch={name:dict(stats) for name,stats in audit.stats.items()} if audit else {})
     return result
 
 
@@ -322,6 +371,8 @@ def main():
             results.append(result)
         if mib*MIB >= TOPK*sum(sizes.values()):
             results.append(batch_replay(rows, sizes, mib*MIB, args.warm))
+            print(f"PREFETCH_BUDGET_MIB={mib}")
+            print_prefetch(results[-1])
         report["results"].extend(results)
         full = results[0]["full"]
         print(f"LRU_FULL budget_mib={mib} hits={full['hits']} misses={full['misses']} "

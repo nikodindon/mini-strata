@@ -45,7 +45,7 @@ public:
                               float clamp,float shared_clamp);
     void enable_moe_timing();
     void enable_overlap(bool grouped=false);
-    void enable_batch_cache(const std::array<size_t,40>& sizes);
+    void enable_batch_cache(const std::array<size_t,40>& sizes,bool early_shared=false);
     unsigned last_miss_mask()const;
     void read_routed(std::vector<float>& rows)const;
     void prepare_shadow_upload();

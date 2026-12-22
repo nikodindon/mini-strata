@@ -6,9 +6,9 @@
 
 **Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA rejoue actuellement 128 positions imposées. Son débit exclut l’écriture des sorties et le choix du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
 
-## Expérience en cours · V7.4b
+## Expérience en cours · V7.4c
 
-[Comparer le cache des huit experts au LRU global](docs/QWEN4_BATCH_CACHE.md) avec le mode `batch`. Les deux stratégies utilisent le même budget VRAM. Le [simulateur CPU](docs/QWEN4_CACHE_REPLAY.md) vérifie séparément leurs compteurs.
+[Avancer le calcul de l’expert partagé](docs/QWEN4_SHARED.md) avec le mode `shared`. Les deux variantes conservent le [cache V7.4b](docs/QWEN4_BATCH_CACHE.md). Le rejeu CPU distingue les préchargements potentiellement utiles des transferts inutiles.
 
 [Ancien guide Ornith](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.fr.md) pour le modèle et le serveur précédents.
 

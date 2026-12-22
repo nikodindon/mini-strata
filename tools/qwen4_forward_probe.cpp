@@ -879,7 +879,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool batch=mode&&std::string(mode)=="BATCH";
+        const bool shared_first=mode&&std::string(mode)=="SHARED";
+        const bool batch=shared_first||(mode&&std::string(mode)=="BATCH");
         const bool grouped=batch||(mode&&std::string(mode)=="GROUPED");
         const bool overlap=grouped||(mode&&std::string(mode)=="OVERLAP");
         const bool pin_mode=overlap||(mode&&std::string(mode)=="PIN");
@@ -895,7 +896,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -933,7 +934,8 @@ int main(int argc,char** argv) {
                     const bool pinned=overlap||timed;
                     if(overlap)std::cout<<"OVERLAP_ENABLED="<<int(grouped||timed)<<std::endl;
                     if(grouped)std::cout<<"GROUPED_ENABLED="<<int(batch||timed)<<std::endl;
-                    if(batch)std::cout<<"BATCH_CACHE_ENABLED="<<int(timed)<<std::endl;
+                    if(batch)std::cout<<"BATCH_CACHE_ENABLED="<<int(shared_first||timed)<<std::endl;
+                    if(shared_first)std::cout<<"EARLY_SHARED_ENABLED="<<int(timed)<<std::endl;
                     std::cout<<"PINNED_EXPERTS tensors="<<(pinned?120:0)
                              <<" bytes="<<(pinned?routed_bytes:0)<<std::endl;
                     std::ifstream mem("/proc/meminfo");
@@ -946,7 +948,7 @@ int main(int argc,char** argv) {
                 f.route_log=&routes;
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
                 if(overlap&&(grouped||timed))f.gpu_experts->enable_overlap(grouped&&(batch||timed));
-                if(batch&&timed)f.gpu_experts->enable_batch_cache(payloads);
+                if(batch&&(shared_first||timed))f.gpu_experts->enable_batch_cache(payloads,shared_first&&timed);
                 if(shadow_mode){
                     f.masks=&miss_masks;
                     f.record_masks=residual==ResidualMode::Verify;

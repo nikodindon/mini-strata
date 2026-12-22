@@ -319,7 +319,23 @@ struct CudaExpertCache::Impl {
         launch_pack(15,a.hidden.p,expert_cuda_detail::F,a.packed_hidden.p);
         launch_expert(e.down.type,d,a.packed_hidden.p,expert_cuda_detail::F,expert_cuda_detail::N,rd,a.output.p+j*expert_cuda_detail::N,a.books);
     }
-    void run_overlap(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
+    bool early_shared=false;
+    uint64_t shared_calls=0,shared_before_wait=0;
+    void run_shared(unsigned layer,float shared_clamp){
+        using namespace expert_cuda_detail;
+        auto& a=*this;
+        auto& d=*resident;
+        const auto& w=d.layers[layer];
+        launch_pack(8,a.input.p,N,d.q8_input.p);
+        launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
+        launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
+        swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,shared_clamp);check(cudaGetLastError());
+        launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
+        launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
+        launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.input.p),N,1,N*4,d.sg.p);
+        if(batch_cache)++shared_calls;
+    }
+    bool run_overlap(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp,float shared_clamp){
         using namespace expert_cuda_detail;
         // finish() ends with a blocking result read. Every previous layer's
         // readers and their upload dependencies have therefore retired.
@@ -368,7 +384,16 @@ struct CudaExpertCache::Impl {
         };
         if(queue->grouped&&plan.independent()){
             for(size_t j=0;j<K;++j)if(!plan.slots[j].hit)upload(j,true);
+            // The shared path reads input and resident Q8_0 weights. It
+            // never touches the transfer arena or grouped Q8_K scratch.
+            // Issue it on the compute stream before the first upload fence.
+            bool moved=false;
             plan.waves([&](const auto& lanes,unsigned count,bool wait){
+                if(wait&&early_shared&&!moved){
+                    run_shared(layer,shared_clamp);
+                    ++shared_before_wait;
+                    moved=true;
+                }
                 // All uploads use one FIFO. The final event covers this wave.
                 if(wait)check(cudaStreamWaitEvent(0,queue->ready[lanes[count-1]],0));
                 GroupedViews batch{};
@@ -382,7 +407,7 @@ struct CudaExpertCache::Impl {
                 queue->grouped->run(batch,count,packed_input.p,output.p,books,clamp);
             });
             ++queue->independent;
-            return;
+            return moved;
         }
         const bool ok=plan.submit(upload,[&](size_t j,bool wait){
             if(wait)check(cudaStreamWaitEvent(0,queue->ready[j],0));
@@ -393,6 +418,7 @@ struct CudaExpertCache::Impl {
             compute_expert(j,e,clamp,g,u,u+e.up.bytes,rg[j],ru[j],rd[j]);
         });
         if(ok)++queue->independent;else ++queue->fallback;
+        return false;
     }
     void run_routed(unsigned layer,const std::vector<CudaExpertView>& experts,float clamp){
         auto& a=*this;
@@ -479,10 +505,11 @@ void CudaExpertCache::enable_overlap(bool grouped){
     p->queue->init();
     if(grouped)p->queue->grouped=std::make_unique<GroupedExperts>();
 }
-void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes){
+void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool early_shared){
     if(!p->queue||!p->queue->grouped||p->layers||p->batch_cache)
         throw std::runtime_error("batch cache requires fresh grouped MoE");
     p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes);
+    p->early_shared=early_shared;
 }
 void CudaExpertCache::enable_moe_timing(){
     if(!p->resident||p->layers||p->timing||p->queue)throw std::runtime_error("expected a fresh resident MoE");
@@ -529,17 +556,11 @@ std::vector<float> CudaExpertCache::finish(unsigned layer,const std::vector<Cuda
     for(size_t j=0;j<K;++j)if(experts[j].id!=unsigned(d.selected.ids[j]))
         throw std::runtime_error("resident MoE selected ID mismatch");
     auto start=std::chrono::steady_clock::now();
-    if(a.queue)a.run_overlap(layer,experts,clamp);
+    bool moved=false;
+    if(a.queue)moved=a.run_overlap(layer,experts,clamp,shared_clamp);
     else a.run_routed(layer,experts,clamp);
-    const auto& w=d.layers[layer];
     if(a.timing)a.timing->begin(MoeTiming::Shared);
-    launch_pack(8,a.input.p,N,d.q8_input.p);
-    launch(8,w.gate,d.q8_input.p,N,F,N/32*34,a.gate.p);
-    launch(8,w.up,d.q8_input.p,N,F,N/32*34,a.up.p);
-    swiglu<<<2,256>>>(a.gate.p,a.up.p,a.hidden.p,shared_clamp);check(cudaGetLastError());
-    launch_pack(8,a.hidden.p,F,d.q8_hidden.p);
-    launch(8,w.down,d.q8_hidden.p,F,N,F/32*34,d.shared.p);
-    launch(0,w.shared_gate,reinterpret_cast<const uint8_t*>(a.input.p),N,1,N*4,d.sg.p);
+    if(!moved)a.run_shared(layer,shared_clamp);
     if(a.timing){a.timing->end();a.timing->begin(MoeTiming::Merge);}
     merge_output<<<N/256,256>>>(a.output.p,d.shared.p,d.sg.p,d.routing.p,d.result.p);check(cudaGetLastError());
     if(a.timing)a.timing->end();
@@ -567,6 +588,8 @@ void CudaExpertCache::report(size_t tokens)const{
     if(a.batch_cache)counters(*a.batch_cache);else counters(a.index);
     if(a.resident)std::cout<<"not_isolated";else std::cout<<a.seconds;
     std::cout<<std::endl;
+    if(a.batch_cache)std::cout<<"SHARED_SCHEDULE calls="<<a.shared_calls
+        <<" before_wait="<<a.shared_before_wait<<std::endl;
     if(a.queue)std::cout<<"OVERLAP_STATS independent="<<a.queue->independent
         <<" fallback="<<a.queue->fallback<<" async_experts="<<a.queue->async_copies
         <<" serial_experts="<<a.queue->serial_copies<<std::endl;
