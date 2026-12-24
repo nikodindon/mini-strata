@@ -6,9 +6,9 @@
 
 **Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe supports both 128 fixed positions and short greedy generation with token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
 
-## Current experiment · V7.14
+## Current experiment · V7.15
 
-[Benchmark one PCIe copy per expert miss](docs/QWEN4_SINGLECOPY.md) with `singlecopy`. Both variants use IQpack in [greedy generation](docs/QWEN4_DECODE.md).
+[Compare two expert cache budgets during greedy generation](docs/QWEN4_CACHE_SWEEP.md) with `sweep`. Both variants use [one PCIe copy per expert miss](docs/QWEN4_SINGLECOPY.md).
 
 [Historical Ornith instructions](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.md) describe the previous model and server.
 

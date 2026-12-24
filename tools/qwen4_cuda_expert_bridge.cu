@@ -492,6 +492,11 @@ CudaExpertCache::CudaExpertCache(size_t budget):p(std::make_unique<Impl>(budget)
              <<" free_mib="<<free/expert_cuda_detail::MIB<<" total_mib="<<total/expert_cuda_detail::MIB<<std::endl;
 }
 CudaExpertCache::~CudaExpertCache()=default;
+int CudaExpertCache::free_mib(){
+    size_t available=0,total=0;
+    check(cudaMemGetInfo(&available,&total));
+    return int(available/expert_cuda_detail::MIB);
+}
 std::vector<std::vector<float>> CudaExpertCache::step(unsigned layer,const std::vector<CudaExpertView>& experts,
                                                      const std::vector<float>& x,float clamp){
     if(layer>=40||experts.size()!=expert_cuda_detail::K||x.size()!=expert_cuda_detail::N||!std::isfinite(clamp)||clamp<0)

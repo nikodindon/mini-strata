@@ -10,7 +10,8 @@ from qwen4_summarize_decode import FILES,summarize
 
 
 class DecodeTest(unittest.TestCase):
-    def make(self,n,single=False):
+    def make(self,n,single=False,free=None):
+        single=single or free is not None
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         run=Path(tmp.name)
@@ -36,9 +37,18 @@ class DecodeTest(unittest.TestCase):
                 lines.append(f"TOKEN pos={j} id={x} argmax={ids[max(0,j-31)]} logit=1")
             lines.extend(f"GREEDY_TOKEN index={j} id={x}" for j,x in enumerate(ids))
             sec=4 if b else 5
+            if free is not None:
+                low,high=(1024,1152) if free==436 else (896,1024)
+                budget=1024 if not i else high if b else low
+                stats=batch_replay(rows,sizes,budget*MIB,0,decay=True)
+                counts=expected_counts(stats)
+                waves=stats["waves"]
+                lines.extend([f"CACHE_SWEEP a={low} b={high} free_mib={free}",
+                              f"GROUPED_STATS waves={waves} experts={320*length} routed_launches={3*waves}",
+                              f"SHARED_SCHEDULE calls={40*length} before_wait={stats['miss_groups']}"])
             if single:
                 misses=counts[3]
-                lines.extend([f"EXPERT_UPLOAD single={int(b)} calls={misses if b else 3*misses}",
+                lines.extend([f"EXPERT_UPLOAD single={int(b or free is not None)} calls={misses if b or free is not None else 3*misses}",
                               f"OVERLAP_STATS independent={40*length} fallback=0 async_experts={misses} serial_experts=0"])
             lines.extend([f"GREEDY_TOTAL prompt_tokens=32 generated={n} decode_steps={steps} prefill_seconds=2 "
                           f"decode_seconds={sec} decode_tok_s={steps/sec} finish={'budget' if n==96 else 'eos'}",
@@ -67,6 +77,20 @@ class DecodeTest(unittest.TestCase):
             log.write_text(text.replace(a,b,1))
             with self.assertRaises(ValueError):
                 summarize(run,True)
+
+    def test_sweep(self):
+        for free in (436,301):
+            run=self.make(96,free=free)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                summarize(run,sweep=True)
+            self.assertIn("SWEEP_ABBA",out.getvalue())
+            log=run/"forward.log"
+            text=log.read_text()
+            for a,b in [("CACHE_SWEEP a=","CACHE_SWEEP a=9"),("single=1","single=0"),
+                        ("waves=","waves=9"),("budget_mib=1024","budget_mib=1056")]:
+                log.write_text(text.replace(a,b,1))
+                with self.assertRaises(ValueError):
+                    summarize(run,sweep=True)
 
     def test_bad_feedback(self):
         run=self.make(96)

@@ -2,6 +2,7 @@
 // All trunk weights are eagerly copied into anonymous host allocations.
 // Short-context, token-at-a-time, F32 activations; not a performance engine.
 #include "strata/qwen4/expert_arena.hpp"
+#include "strata/qwen4/cache_sweep.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/qwen4/hyper_connection.hpp"
 #ifdef STRATA_Q4_LLAMA_HC_GRAPH
@@ -906,7 +907,8 @@ int main(int argc,char** argv) {
         if(moe_control)throw std::runtime_error("resident MoE requires CUDA GDN/expert build");
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
-        const bool single=mode&&std::string(mode)=="SINGLECOPY";
+        const bool sweep=mode&&std::string(mode)=="SWEEP";
+        const bool single=sweep||(mode&&std::string(mode)=="SINGLECOPY");
         const bool decode=single||(mode&&std::string(mode)=="DECODE");
         if(decode&&(ids.size()!=32||greedy_tokens!=96))
             throw std::runtime_error("DECODE requires 32 prompt IDs and 96 greedy tokens");
@@ -944,7 +946,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK, DECODE, SINGLECOPY or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK, DECODE, SINGLECOPY, SWEEP or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -960,6 +962,7 @@ int main(int argc,char** argv) {
                     r.expert(p+"ffn_down_exps.weight",F,N,0).bytes;
             }
         }
+        CacheSweep budgets{expert_mib,expert_mib};
         auto run=[&](const char* path,bool force_cpu,size_t threads,bool borrow=false,size_t trunk=1,bool graph_pool=false,int cache_mib=-1,bool cuda_head=false,bool cuda_hc=false,bool cuda_qsa=false,bool cuda_moe=false,bool parallel_router=false,ResidualMode residual=ResidualMode::Default,bool timed=false){
             std::cout<<"FORWARD_RUN_BEGIN output="<<path<<" force_cpu="<<force_cpu<<std::endl;
             std::cout<<"HEAD_THREADS="<<threads<<std::endl;
@@ -1023,7 +1026,7 @@ int main(int argc,char** argv) {
                                 f.packed_gdn=kpack_mode&&(qsapack||timed);
                                 f.packed_qsa=qsapack&&(iqpack||timed);
                                 if(iqpack&&(single||timed))f.gpu_experts->enable_iqpack();
-                                if(single&&timed)f.gpu_experts->enable_single_copy();
+                                if(single&&(sweep||timed))f.gpu_experts->enable_single_copy();
                             }
                         }
                     }
@@ -1142,6 +1145,14 @@ int main(int argc,char** argv) {
                 }
             }
             if(f.gpu_experts)f.gpu_experts->report(evaluated);
+            if(sweep){
+                // Query after inference, before the resident allocations are freed.
+                const int available=CudaExpertCache::free_mib();
+                if(residual==ResidualMode::Verify)
+                    budgets=CacheSweep::select(expert_mib,available);
+                std::cout<<"CACHE_SWEEP a="<<budgets.a<<" b="<<budgets.b
+                         <<" free_mib="<<available<<std::endl;
+            }
 #endif
 #ifdef STRATA_Q4_PERSISTENT_GRAPH_POOL
             std::cout<<"GRAPH_POOL_TOTAL calls="<<graph_executor.calls<<" workspace_grows="<<graph_executor.grows
@@ -1189,7 +1200,7 @@ int main(int argc,char** argv) {
                 if(pin_mode&&!overlap&&i==4)registration.release();
 #endif
                 run(paths[i].c_str(),false,head_threads,access=="BORROW",trunk_threads,graph_mode=="1",
-                    expert_mib,true,true,true,true,true,
+                    i==0?expert_mib:((i==2||i==3)?budgets.b:budgets.a),true,true,true,true,true,
                     breakdown&&i>0?ResidualMode::Native:modes[i],breakdown&&(i==2||i==3));
             }
 #ifdef STRATA_Q4_CUDA_EXPERT_CACHE
