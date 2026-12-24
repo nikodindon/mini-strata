@@ -144,6 +144,11 @@ def qsapack_profile(field, log, active):
     return types, counts, reused
 
 
+def iqpack_profile(field, active):
+    enabled, experts = map(int,field(r"IQPACK enabled=([01]) experts=(\d+)$"))
+    require(enabled==int(active) and experts==(40960 if active else 0), "wrong IQPACK expert count")
+
+
 def direct_profile(field, active):
     counts = tuple(map(int, field(r"HC_DIRECT enabled=([01]) gdn=(\d+) qsa=(\d+) moe=(\d+)$")))
     require(counts == ((1,3840,1280,5120) if active else (0,0,0,0)), "invalid HC handoff counts")
@@ -185,7 +190,8 @@ def check_batch(run, counters, transfers, groups, shared_moves=None, direct=Fals
     return control, candidate
 
 
-def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False, kpack=False, qsapack=False):
+def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=False, batch=False, shared=False, direct=False, decay=False, planes=False, hcplanes=False, sharedplanes=False, kpack=False, qsapack=False, iqpack=False):
+    qsapack = qsapack or iqpack
     kpack = kpack or qsapack
     qsa_inventory = None
     qsa_ms = [[], []]
@@ -270,7 +276,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                                     if kpack:
                                         mats, counts = kpack_profile(field, log, qsapack or timed)
                                         if qsapack:
-                                            types, qcounts, reuse = qsapack_profile(field, log, timed)
+                                            types, qcounts, reuse = qsapack_profile(field, log, iqpack or timed)
+                                            if iqpack:
+                                                iqpack_profile(field, timed)
                                             if qsa_inventory is None:
                                                 qsa_inventory = types
                                             require(types == qsa_inventory, "changed QSA inventory")
@@ -312,7 +320,9 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                     group = grouped_profile(field, log, batch or timed, stats)
                     if batch or timed:
                         group_stats.append(group)
-                    if qsapack:
+                    if iqpack:
+                        label = "IQPACK" if timed else "QSAPACK"
+                    elif qsapack:
                         label = "QSAPACK" if timed else "KPACK"
                     elif kpack:
                         label = "KPACK" if timed else "SHAREDPLANES"
@@ -366,6 +376,13 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
                 ga, gb = map(statistics.mean,gdn_ms)
                 if qsapack:
                     qa, qb = map(statistics.mean,qsa_ms)
+                    if iqpack:
+                        print(f"IQPACK_CHECK experts=40960 waves={group_stats[2][0]} hits={cache['hits']} "
+                              f"misses={cache['misses']} upload_mib_pos={cache['upload_mib_pos']:.3f}")
+                        print(f"IQPACK_ABBA qsapack_pos_s={128/a:.4f} iqpack_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
+                              f"hc_moe_a_ms_pos={af:.5f} hc_moe_b_ms_pos={bf:.5f} moe_saved_ms_pos={af-bf:.5f} "
+                              f"saved_ms_pos={(a-b)*1000/128:.5f} gain_with_setup_pct={((a+sa/1000)/(b+sb/1000)-1)*100:.2f}")
+                        return
                     print(f"QSAPACK_CHECK q4={qcounts[0]} q5={qcounts[1]} q6={qcounts[2]} calls={128*sum(qcounts)} "
                           f"reused={128*reuse} gdn_calls={128*sum(counts)} upload_mib_pos={cache['upload_mib_pos']:.3f}")
                     print(f"QSAPACK_ABBA kpack_pos_s={128/a:.4f} qsapack_pos_s={128/b:.4f} gain_pct={(a/b-1)*100:.2f} "
@@ -472,4 +489,4 @@ def summarize(run, moe=False, shadow=False, pin=False, overlap=False, grouped=Fa
 if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else "residual"
     summarize(Path(sys.argv[1]), moe=mode == "moe", shadow=mode == "shadow", pin=mode == "pin",
-              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes", kpack=mode == "kpack", qsapack=mode == "qsapack")
+              overlap=mode == "overlap", grouped=mode == "grouped", batch=mode == "batch", shared=mode == "shared", direct=mode == "direct", decay=mode == "decay", planes=mode == "planes", hcplanes=mode == "hcplanes", sharedplanes=mode == "sharedplanes", kpack=mode == "kpack", qsapack=mode == "qsapack", iqpack=mode == "iqpack")

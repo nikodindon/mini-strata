@@ -3,6 +3,7 @@
 // Shared Q8_K activation pack and DP4A signed dot helpers.
 #include "cuda_probe_kernels.cuh"
 #include "iq_codebooks.hpp"
+#include "iq_signs.hpp"
 
 namespace strata::qwen4::cuda_probe {
 struct ExpertCodebooks {
@@ -14,7 +15,7 @@ struct ExpertCodebooks {
     }
 };
 
-template<int TYPE>
+template<int TYPE,bool Packed=false>
 __device__ __forceinline__ float expert_row(const uint8_t* weights,const uint8_t* activation,
                                            int width,int row,size_t stride,
                                            const uint64_t* grid2,const uint32_t* grid3){
@@ -45,7 +46,8 @@ __device__ __forceinline__ float expert_row(const uint8_t* weights,const uint8_t
                 const int v=i/8;
                 unsigned ix=p[2+v]|(((p[66+g]>>(2*(v%4)))&3u)<<8);
                 const uint64_t code=grid2[ix];
-                for(int j=0;j<4;++j){
+                if constexpr(Packed)packed=iq_signed_word(uint32_t(code>>(8*k)),p[34+v]>>k);
+                else for(int j=0;j<4;++j){
                     int mag=int((code>>(8*(k+j)))&255u);
                     if(p[34+v]&(1u<<(k+j)))mag=-mag;
                     packed|=(unsigned(mag)&255u)<<(8*j);
@@ -54,7 +56,8 @@ __device__ __forceinline__ float expert_row(const uint8_t* weights,const uint8_t
                 const int v=(i+k)/4;
                 unsigned ix=p[2+v]|(((p[66+g]>>(v%8))&1u)<<8);
                 const uint32_t code=grid3[ix];
-                for(int j=0;j<4;++j){
+                if constexpr(Packed)packed=iq_signed_word(code,p[74+i/8]>>k);
+                else for(int j=0;j<4;++j){
                     int mag=int((code>>(8*j))&255u);
                     if(p[74+i/8]&(1u<<(k+j)))mag=-mag;
                     packed|=(unsigned(mag)&255u)<<(8*j);
@@ -67,7 +70,8 @@ __device__ __forceinline__ float expert_row(const uint8_t* weights,const uint8_t
                     packed|=(unsigned(values[q])&255u)<<(8*j);
                 }
             }
-            dot=__dp4a(int(packed),int(u32(a+4+i+k)),dot);
+            const auto* ap=a+4+i+k;
+            dot=__dp4a(int(packed),int(Packed?kpack::load<false>(ap):u32(ap)),dot);
         }
         sum+=(f16(p)*f32(a))*scale*float(dot);
     }

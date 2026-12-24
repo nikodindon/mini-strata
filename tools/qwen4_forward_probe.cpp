@@ -894,7 +894,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool qsapack=mode&&std::string(mode)=="QSAPACK";
+        const bool iqpack=mode&&std::string(mode)=="IQPACK";
+        const bool qsapack=iqpack||(mode&&std::string(mode)=="QSAPACK");
         const bool kpack_mode=qsapack||(mode&&std::string(mode)=="KPACK");
         const bool sharedplanes=kpack_mode||(mode&&std::string(mode)=="SHAREDPLANES");
         const bool hcplanes=sharedplanes||(mode&&std::string(mode)=="HCPLANES");
@@ -918,7 +919,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -995,7 +996,8 @@ int main(int argc,char** argv) {
                                 ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
                                 std::cout<<"SHARED_PLANES matrices="<<((kpack_mode||timed)?120:0)<<" setup_ms="<<((kpack_mode||timed)?ms:0)<<std::endl;
                                 f.packed_gdn=kpack_mode&&(qsapack||timed);
-                                f.packed_qsa=qsapack&&timed;
+                                f.packed_qsa=qsapack&&(iqpack||timed);
+                                if(iqpack&&timed)f.gpu_experts->enable_iqpack();
                             }
                         }
                     }

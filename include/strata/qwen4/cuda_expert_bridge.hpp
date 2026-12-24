@@ -46,6 +46,7 @@ public:
     void enable_moe_timing();
     void enable_overlap(bool grouped=false);
     void enable_shared_planes();
+    void enable_iqpack();
     void enable_batch_cache(const std::array<size_t,40>& sizes,bool early_shared=false,bool decay4=false);
     unsigned last_miss_mask()const;
     void read_routed(std::vector<float>& rows)const;

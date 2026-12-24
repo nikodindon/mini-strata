@@ -532,6 +532,11 @@ void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool
     p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes,decay4);
     p->early_shared=early_shared;
 }
+void CudaExpertCache::enable_iqpack(){
+    if(!p->queue||!p->queue->grouped||p->layers||!p->batch_cache)
+        throw std::logic_error("IQPACK requires fresh grouped cache");
+    p->queue->grouped->packed_signs=true;
+}
 void CudaExpertCache::enable_shared_planes(){
     using namespace expert_cuda_detail;
     static_assert(N==2048&&F==512);
@@ -635,6 +640,7 @@ void CudaExpertCache::report(size_t tokens)const{
         <<" serial_experts="<<a.queue->serial_copies<<std::endl;
     if(a.queue&&a.queue->grouped){
         const auto& group=*a.queue->grouped;
+        std::cout<<"IQPACK enabled="<<int(group.packed_signs)<<" experts="<<group.packed_experts<<std::endl;
         std::cout<<"GROUPED_STATS waves="<<group.waves<<" experts="<<group.experts
                  <<" routed_launches="<<3*group.waves+40*a.queue->fallback<<std::endl;
     }
