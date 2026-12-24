@@ -908,7 +908,8 @@ int main(int argc,char** argv) {
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool sweep=mode&&std::string(mode)=="SWEEP";
-        const bool single=sweep||(mode&&std::string(mode)=="SINGLECOPY");
+        const bool wave3=mode&&std::string(mode)=="WAVE3";
+        const bool single=wave3||sweep||(mode&&std::string(mode)=="SINGLECOPY");
         const bool decode=single||(mode&&std::string(mode)=="DECODE");
         if(decode&&(ids.size()!=32||greedy_tokens!=96))
             throw std::runtime_error("DECODE requires 32 prompt IDs and 96 greedy tokens");
@@ -1026,7 +1027,7 @@ int main(int argc,char** argv) {
                                 f.packed_gdn=kpack_mode&&(qsapack||timed);
                                 f.packed_qsa=qsapack&&(iqpack||timed);
                                 if(iqpack&&(single||timed))f.gpu_experts->enable_iqpack();
-                                if(single&&(sweep||timed))f.gpu_experts->enable_single_copy();
+                                if(single&&(wave3||sweep||timed))f.gpu_experts->enable_single_copy(wave3&&timed);
                             }
                         }
                     }

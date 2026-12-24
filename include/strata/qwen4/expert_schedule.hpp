@@ -18,11 +18,11 @@ struct ExpertSchedule {
         }
         return true;
     }
-    // All cached experts are ready. Consume later uploads in pairs, in
+    // All cached experts are ready. Consume later uploads in groups, in
     // stream order, without waiting for the entire layer. Only independent
     // plans may be reordered. Each callback receives original router lanes.
     template<class Run>
-    void waves(Run run) const {
+    void waves(Run run,unsigned width=2) const {
         std::array<unsigned,8> lanes{};
         unsigned n=0;
         for(unsigned j=0;j<8;++j)if(slots[j].hit)lanes[n++]=j;
@@ -30,7 +30,7 @@ struct ExpertSchedule {
         n=0;
         for(unsigned j=0;j<8;++j)if(!slots[j].hit){
             lanes[n++]=j;
-            if(n==2){run(lanes,n,true);n=0;}
+            if(n==width){run(lanes,n,true);n=0;}
         }
         if(n)run(lanes,n,true);
     }

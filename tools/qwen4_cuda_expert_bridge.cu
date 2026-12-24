@@ -324,6 +324,7 @@ struct CudaExpertCache::Impl {
     // Non-owning pointer valid between route and the blocking finish read.
     float* hc_input=nullptr;
     float* activations() const {return hc_input?hc_input:input.p;}
+    unsigned miss_width=2;
     bool early_shared=false,single_copy=false;
     uint64_t upload_calls=0;
     uint64_t shared_calls=0,shared_before_wait=0;
@@ -436,7 +437,7 @@ struct CudaExpertCache::Impl {
                     batch.view[i]={g,u,u+e.up.bytes,e.gate.type,e.up.type,e.down.type,j};
                 }
                 queue->grouped->run(batch,count,packed_input.p,output.p,books,clamp);
-            });
+            },miss_width);
             ++queue->independent;
             return moved;
         }
@@ -547,10 +548,11 @@ void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool
     p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes,decay4);
     p->early_shared=early_shared;
 }
-void CudaExpertCache::enable_single_copy(){
+void CudaExpertCache::enable_single_copy(bool triples){
     if(!p->batch_cache||p->layers||!p->queue||!p->queue->grouped||!p->queue->grouped->packed_signs)
         throw std::logic_error("single copy requires fresh IQPACK cache");
     p->single_copy=true;
+    p->miss_width=triples?3:2;
 }
 void CudaExpertCache::enable_iqpack(){
     if(!p->queue||!p->queue->grouped||p->layers||!p->batch_cache)
@@ -662,6 +664,7 @@ void CudaExpertCache::report(size_t tokens)const{
         const auto& group=*a.queue->grouped;
         if(a.batch_cache)std::cout<<"EXPERT_UPLOAD single="<<int(a.single_copy)<<" calls="<<a.upload_calls<<std::endl;
         std::cout<<"IQPACK enabled="<<int(group.packed_signs)<<" experts="<<group.packed_experts<<std::endl;
+        if(a.single_copy)std::cout<<"MISS_WIDTH="<<a.miss_width<<std::endl;
         std::cout<<"GROUPED_STATS waves="<<group.waves<<" experts="<<group.experts
                  <<" routed_launches="<<3*group.waves+40*a.queue->fallback<<std::endl;
     }

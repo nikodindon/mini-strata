@@ -233,7 +233,7 @@ def print_prefetch(result):
               f"extra_mib_pos={stats['wasted_bytes']/MIB/positions:.3f}")
 
 
-def batch_replay(rows, sizes, budget, warm, decay=False):
+def batch_replay(rows, sizes, budget, warm, decay=False, width=2):
     """Independent model of the fixed-slot, top-eight-aware CUDA cache."""
     count = min(EXPERTS, budget//sum(sizes.values()))
     if count < TOPK or not 0 <= warm < len(rows):
@@ -246,7 +246,7 @@ def batch_replay(rows, sizes, budget, warm, decay=False):
             remaining -= sizes[layer]
     scores = [[0]*EXPERTS for _ in capacity] if decay else None
     recent = [[] for _ in capacity]
-    evictions = waves = miss_groups = 0
+    evictions = waves = miss_groups = decode_waves = 0
     audit = PrefetchAudit() if warm else None
     results = []
     for pos,row in enumerate(rows):
@@ -274,11 +274,14 @@ def batch_replay(rows, sizes, budget, warm, decay=False):
             hits += len(resident)
             missed.append(len(missing)*sizes[i])
             miss_groups += bool(missing)
-            waves += bool(resident) + (len(missing)+1)//2
+            groups = bool(resident) + (len(missing)+width-1)//width
+            waves += groups
+            if pos >= warm:
+                decode_waves += groups
         results.append((hits,missed,evictions,0))
     used = sum(len(c)*sizes[i] for i,c in enumerate(recent))
     result = rollup(results, sizes, "decay4" if decay else "batch", budget, warm, 0, used, used)
-    result.update(waves=waves, slots=capacity, miss_groups=miss_groups,
+    result.update(waves=waves, decode_waves=decode_waves, slots=capacity, miss_groups=miss_groups,
                   prefetch={name:dict(stats) for name,stats in audit.stats.items()} if audit else {})
     return result
 
