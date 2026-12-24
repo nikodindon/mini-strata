@@ -10,8 +10,8 @@ from qwen4_summarize_decode import FILES,summarize
 
 
 class DecodeTest(unittest.TestCase):
-    def make(self,n,single=False,free=None,wave3=False):
-        single=single or wave3 or free is not None
+    def make(self,n,single=False,free=None,wave3=False,top1=False):
+        single=single or wave3 or top1 or free is not None
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         run=Path(tmp.name)
@@ -46,8 +46,10 @@ class DecodeTest(unittest.TestCase):
                 lines.extend([f"CACHE_SWEEP a={low} b={high} free_mib={free}",
                               f"GROUPED_STATS waves={waves} experts={320*length} routed_launches={3*waves}",
                               f"SHARED_SCHEDULE calls={40*length} before_wait={stats['miss_groups']}"])
-            if wave3:
-                width=3 if b else 2
+            if top1:
+                lines.append(f"HEAD_TOP1 compact={int(i in (0,2,3))} verified={length if i==0 else 0}")
+            if wave3 or top1:
+                width=3 if wave3 and b else 2
                 stats=batch_replay(rows,sizes,1024*MIB,0,decay=True,width=width)
                 waves=stats["waves"]
                 lines.extend([f"MISS_WIDTH={width}",
@@ -55,7 +57,7 @@ class DecodeTest(unittest.TestCase):
                               f"SHARED_SCHEDULE calls={40*length} before_wait={stats['miss_groups']}"])
             if single:
                 misses=counts[3]
-                lines.extend([f"EXPERT_UPLOAD single={int(b or wave3 or free is not None)} calls={misses if b or wave3 or free is not None else 3*misses}",
+                lines.extend([f"EXPERT_UPLOAD single={int(b or wave3 or top1 or free is not None)} calls={misses if b or wave3 or top1 or free is not None else 3*misses}",
                               f"OVERLAP_STATS independent={40*length} fallback=0 async_experts={misses} serial_experts=0"])
             lines.extend([f"GREEDY_TOTAL prompt_tokens=32 generated={n} decode_steps={steps} prefill_seconds=2 "
                           f"decode_seconds={sec} decode_tok_s={steps/sec} finish={'budget' if n==96 else 'eos'}",
@@ -110,6 +112,22 @@ class DecodeTest(unittest.TestCase):
             log.write_text(text.replace(a,b,1))
             with self.assertRaises(ValueError):
                 summarize(run,wave3=True)
+
+    def test_top1(self):
+        for n in (1,96):
+            run=self.make(n,top1=True)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                summarize(run,top1=True)
+            self.assertIn("TOP1_CHECK",out.getvalue())
+            if n==96:
+                self.assertIn("TOP1_ABBA",out.getvalue())
+            log=run/"forward.log"
+            text=log.read_text()
+            for a,b in [("compact=0","compact=1"),("logit=1","logit=2"),
+                        ("compact=1 verified=","compact=1 verified=9"),("MISS_WIDTH=2","MISS_WIDTH=3")]:
+                log.write_text(text.replace(a,b,1))
+                with self.assertRaises(ValueError):
+                    summarize(run,top1=True)
 
     def test_bad_feedback(self):
         run=self.make(96)

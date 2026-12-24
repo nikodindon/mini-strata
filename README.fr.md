@@ -6,7 +6,9 @@
 
 **Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA propose un rejeu de 128 positions imposées et une génération libre courte avec sélection du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
 
-## Expérience en cours · V7.16
+## Expérience en cours · V7.17
+
+[Sélectionner le prochain token sur GPU](docs/QWEN4_TOP1.md) avec `top1`, à cache constant et par paires.
 
 [Comparer les groupes de deux et trois experts absents](docs/QWEN4_WAVE3.md) à cache constant avec `wave3`.
 

@@ -188,7 +188,39 @@ void CudaHeadProjection::enable_planes(){
     check(cudaStreamSynchronize(0));
     p->planes=true;
 }
-std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
+namespace {
+// -1 propagates invalid logits. Equal values select the first vocabulary ID.
+__device__ int better_logit(const float* x,int a,int b){
+    if(a<0||b<0)return -1;
+    return x[a]>x[b]||(x[a]==x[b]&&a<b)?a:b;
+}
+template<bool Final>
+__global__ void head_top1(const float* x,int n,int* partial,float* result){
+    __shared__ int ids[256];
+    const int t=threadIdx.x;
+    int best;
+    if constexpr(Final)best=partial[t];
+    else{
+        // All 256 * 256 initial lanes are valid for this vocabulary.
+        int i=blockIdx.x*256+t;
+        best=isfinite(x[i])?i:-1;
+        for(i+=256*256;i<n;i+=256*256)
+            best=better_logit(x,best,isfinite(x[i])?i:-1);
+    }
+    ids[t]=best;
+    for(int stride=128;stride;stride/=2){
+        __syncthreads();
+        if(t<stride)ids[t]=better_logit(x,ids[t],ids[t+stride]);
+    }
+    if(t==0){
+        if constexpr(Final){
+            result[0]=float(ids[0]);
+            result[1]=ids[0]<0?0.f:x[ids[0]];
+        }else partial[blockIdx.x]=ids[0];
+    }
+}
+}
+std::vector<float> CudaHeadProjection::step(const std::vector<float>& input,int* winner,bool verify){
     if(input.size()!=N)throw std::runtime_error("invalid GPU head input");
     upload(p->dx,input);
     if(p->planes){
@@ -198,7 +230,26 @@ std::vector<float> CudaHeadProjection::step(const std::vector<float>& input){
         head_planes::project<2><<<(Impl::V+3)/4,128>>>(p->matrix.data,p->scratch.p,p->dy.p,Impl::V);
         check(cudaGetLastError());
     }else p->matrix.run(p->dx.p,p->scratch.p,p->dy.p);
-    return read(p->dy.p,Impl::V);
+    if(!winner)return read(p->dy.p,Impl::V);
+    static_assert(Impl::V>=256*256&&Impl::V<(1<<24));
+    // Both input buffers are dead after projection on this stream.
+    static_assert(N/32*34>=256*sizeof(int));
+    auto* partial=reinterpret_cast<int*>(p->scratch.p);
+    head_top1<false><<<256,256>>>(p->dy.p,Impl::V,partial,p->dx.p);
+    check(cudaGetLastError());
+    head_top1<true><<<1,256>>>(p->dy.p,Impl::V,partial,p->dx.p);
+    check(cudaGetLastError());
+    auto pair=read(p->dx.p,2);
+    if(!(pair[0]>=0&&pair[0]<Impl::V)||!std::isfinite(pair[1]))
+        throw std::runtime_error("invalid GPU greedy result");
+    *winner=int(pair[0]);
+    if(verify){
+        auto all=read(p->dy.p,Impl::V);
+        for(float v:all)if(!std::isfinite(v))throw std::runtime_error("nonfinite greedy logit");
+        if(std::max_element(all.begin(),all.end())-all.begin()!=*winner||all[*winner]!=pair[1])
+            throw std::runtime_error("GPU greedy mismatch");
+    }
+    return {pair[1]};
 }
 namespace {
 size_t aligned(size_t n){return (n+255)&~size_t(255);}

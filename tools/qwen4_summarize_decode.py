@@ -84,8 +84,8 @@ def check_sweep(logs,sizes,rows,base):
     return stats[a]["evaluation"],stats[b]["evaluation"]
 
 
-def summarize(run, single=False, sweep=False, wave3=False):
-    single = single or sweep or wave3
+def summarize(run, single=False, sweep=False, wave3=False, top1=False):
+    single = single or sweep or wave3 or top1
     text = (run/"forward.log").read_text()
     stops = set(map(int,one(text,r"GREEDY_BUDGET=96 prompt_tokens=32 stop_ids=((?:\d+,)+)").rstrip(",").split(",")))
     prompt = list(map(int,(run/"tokens.ids").read_text().split()))
@@ -102,7 +102,20 @@ def summarize(run, single=False, sweep=False, wave3=False):
     else:
         stats = batch_replay(rows,sizes,budget*MIB,32 if steps else 0,decay=True)
         verify(run/"forward.log",stats)
-    if wave3:
+    if top1:
+        check_grouped(logs,[stats]*5,40*len(rows))
+        reference = None
+        for i,log in enumerate(logs):
+            one(log,"MISS_WIDTH=2")
+            one(log,f"HEAD_TOP1 compact={int(i in (0,2,3))} verified={len(rows) if i==0 else 0}")
+            winners = re.findall(r"^TOKEN pos=\d+ id=\d+ argmax=(\d+) logit=(\S+)",log,re.M)
+            require(len(winners)==len(rows) and all(math.isfinite(float(v)) for _,v in winners),
+                    "missing or invalid top1")
+            if reference is None:
+                reference = winners
+            require(winners==reference,"top1 IDs or reported logits differ")
+        print(f"TOP1_CHECK positions={len(rows)} head_bytes_a={248320*4} head_bytes_b=8")
+    elif wave3:
         triples = batch_replay(rows,sizes,budget*MIB,32 if steps else 0,decay=True,width=3)
         check_grouped(logs,[stats,stats,triples,triples,stats],40*len(rows))
         for log,width in zip(logs,(2,2,3,3,2)):
@@ -128,6 +141,9 @@ def summarize(run, single=False, sweep=False, wave3=False):
     if sweep:
         print(f"SWEEP_ABBA a_tok_s={steps/a:.4f} b_tok_s={steps/b:.4f} gain_pct={(a/b-1)*100:.2f} "
               f"saved_ms_tok={(a-b)*1000/steps:.5f} saved_mib_tok={tail['upload_mib_pos']-larger['upload_mib_pos']:.3f}")
+    elif top1:
+        print(f"TOP1_ABBA cpu_tok_s={steps/a:.4f} gpu_tok_s={steps/b:.4f} "
+              f"gain_pct={(a/b-1)*100:.2f} saved_ms_tok={(a-b)*1000/steps:.5f}")
     elif wave3:
         print(f"WAVE3_ABBA pair_tok_s={steps/a:.4f} triple_tok_s={steps/b:.4f} "
               f"gain_pct={(a/b-1)*100:.2f} saved_ms_tok={(a-b)*1000/steps:.5f} "
@@ -144,7 +160,7 @@ def summarize(run, single=False, sweep=False, wave3=False):
 if __name__=="__main__":
     from strata_tokenizer import Tokenizer
     folder = Path(sys.argv[1])
-    prompt,ids = summarize(folder,sys.argv[3:]==["singlecopy"],sys.argv[3:]==["sweep"],sys.argv[3:]==["wave3"])
+    prompt,ids = summarize(folder,sys.argv[3:]==["singlecopy"],sys.argv[3:]==["sweep"],sys.argv[3:]==["wave3"],sys.argv[3:]==["top1"])
     tokenizer = Tokenizer.from_gguf(sys.argv[2])
     (folder/"prompt.txt").write_text(tokenizer.decode(prompt), encoding="utf-8")
     (folder/"continuation.txt").write_text(tokenizer.decode(ids), encoding="utf-8")

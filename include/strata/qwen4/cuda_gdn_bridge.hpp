@@ -42,7 +42,7 @@ public:
     void enable_planes();
     CudaHeadProjection(const CudaHeadProjection&)=delete;
     CudaHeadProjection& operator=(const CudaHeadProjection&)=delete;
-    std::vector<float> step(const std::vector<float>& input);
+    std::vector<float> step(const std::vector<float>& input,int* winner=nullptr,bool verify=false);
 };
 // All 80 trunk HC matrix pairs share one activation workspace per sequence.
 struct CudaHcWeights {

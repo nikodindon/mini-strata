@@ -534,7 +534,7 @@ struct Forward {
 #endif
         return mix(w,p,x,eps,true);
     }
-    Vec step(int32_t id,bool trace,Q4Trace& dump) {
+    Vec step(int32_t id,bool trace,Q4Trace& dump,int* winner=nullptr,bool verify_top=false) {
         if(id<0||id>=int32_t(V)||pos>=128)throw std::runtime_error("invalid token or short-context limit");
         profile.begin();
         auto& t=w.get("token_embd.weight",{N,V});
@@ -732,7 +732,7 @@ struct Forward {
         profile.mark(ForwardProfile::HC_HEAD);
         Vec logits;
 #ifdef STRATA_Q4_CUDA_GDN_CHAIN
-        if(gpu_head)logits=gpu_head->step(f.mixed);
+        if(gpu_head)logits=gpu_head->step(f.mixed,winner,verify_top);
         else
 #endif
         logits=project_head(w.mat(g.find("output.weight")?"output.weight":"token_embd.weight",N,V),f.mixed,head_threads);
@@ -909,7 +909,8 @@ int main(int argc,char** argv) {
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool sweep=mode&&std::string(mode)=="SWEEP";
         const bool wave3=mode&&std::string(mode)=="WAVE3";
-        const bool single=wave3||sweep||(mode&&std::string(mode)=="SINGLECOPY");
+        const bool top1=mode&&std::string(mode)=="TOP1";
+        const bool single=top1||wave3||sweep||(mode&&std::string(mode)=="SINGLECOPY");
         const bool decode=single||(mode&&std::string(mode)=="DECODE");
         if(decode&&(ids.size()!=32||greedy_tokens!=96))
             throw std::runtime_error("DECODE requires 32 prompt IDs and 96 greedy tokens");
@@ -1027,7 +1028,7 @@ int main(int argc,char** argv) {
                                 f.packed_gdn=kpack_mode&&(qsapack||timed);
                                 f.packed_qsa=qsapack&&(iqpack||timed);
                                 if(iqpack&&(single||timed))f.gpu_experts->enable_iqpack();
-                                if(single&&(wave3||sweep||timed))f.gpu_experts->enable_single_copy(wave3&&timed);
+                                if(single&&(top1||wave3||sweep||timed))f.gpu_experts->enable_single_copy(wave3&&timed);
                             }
                         }
                     }
@@ -1053,11 +1054,16 @@ int main(int argc,char** argv) {
                 out.open(path,std::ios::binary|std::ios::trunc);
                 if(!out)throw std::runtime_error("cannot open logits file");
             }else std::cout<<"DECODE_LOGITS_OUTPUT=OFF"<<std::endl;
+            const bool verify_top=top1&&residual==ResidualMode::Verify;
+            const bool compact=top1&&(timed||verify_top);
             size_t evaluated=0;
             auto evaluate=[&](int32_t id){
                 const size_t i=evaluated++;
                 auto start=std::chrono::steady_clock::now();
-                auto logits=f.step(id,i==0,dump);
+                int winner=-1;
+                auto logits=f.step(id,i==0,dump,compact?&winner:nullptr,verify_top);
+                if(compact&&(winner<0||winner>=int(V)||logits.size()!=1))
+                    throw std::runtime_error("missing CUDA top1");
                 if(greedy_tokens)for(float v:logits)if(!std::isfinite(v))throw std::runtime_error("nonfinite greedy logit");
                 const auto returned=mode?ForwardProfile::Clock::now():start;
                 if(!decode){
@@ -1065,13 +1071,13 @@ int main(int argc,char** argv) {
                     if(!out)throw std::runtime_error("cannot write logits");
                 }
                 const auto written=mode?ForwardProfile::Clock::now():start;
-                size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
+                size_t best=compact?size_t(winner):std::max_element(logits.begin(),logits.end())-logits.begin();
                 if(mode){
                     step_time+=std::chrono::duration<double>(returned-start).count();
                     if(!decode)write_time+=std::chrono::duration<double>(written-returned).count();
                     argmax_time+=std::chrono::duration<double>(ForwardProfile::Clock::now()-written).count();
                 }
-                std::cout<<"TOKEN pos="<<i<<" id="<<id<<" argmax="<<best<<" logit="<<logits[best]
+                std::cout<<"TOKEN pos="<<i<<" id="<<id<<" argmax="<<best<<" logit="<<logits[compact?0:best]
                   <<" seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<std::endl;
                 return int32_t(best);
             };
@@ -1146,6 +1152,7 @@ int main(int argc,char** argv) {
                 }
             }
             if(f.gpu_experts)f.gpu_experts->report(evaluated);
+            if(top1)std::cout<<"HEAD_TOP1 compact="<<int(compact)<<" verified="<<(verify_top?evaluated:0)<<std::endl;
             if(sweep){
                 // Query after inference, before the resident allocations are freed.
                 const int available=CudaExpertCache::free_mib();
