@@ -1,0 +1,63 @@
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_qwen4_cache_replay import fixture
+from qwen4_cache_replay import MIB,batch_replay,expected_counts,load
+from qwen4_summarize_decode import FILES,summarize
+
+
+class DecodeTest(unittest.TestCase):
+    def make(self,n):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run=Path(tmp.name)
+        prompt=list(range(32))
+        (run/"tokens.ids").write_text(" ".join(map(str,prompt)))
+        ids=list(range(40,40+n))
+        if n<96:
+            ids[-1]=200
+        steps=n-1
+        length=32+steps
+        path=run/"native.f32.routes"
+        fixture(path,length)
+        sizes,rows,_=load(path,length,None)
+        counts=expected_counts(batch_replay(rows,sizes,1024*MIB,0,decay=True))
+        keys="budget_mib layers hits misses evictions hit_bytes upload_bytes used_bytes peak_bytes".split()
+        lines=["GREEDY_BUDGET=96 prompt_tokens=32 stop_ids=200,"]
+        for i,name in enumerate(FILES):
+            b=i in (2,3)
+            (run/(name+".generated.ids")).write_text(" ".join(map(str,ids)))
+            lines.extend([f"FORWARD_RUN_BEGIN output={name} force_cpu=0","DECODE_LOGITS_OUTPUT=OFF","CACHE_DECAY4=1",
+                          "GDN_KPACK enabled=1 q4=1","QSA_KPACK enabled=1 q4=1"])
+            for j,x in enumerate(prompt+ids[:-1]):
+                lines.append(f"TOKEN pos={j} id={x} argmax={ids[max(0,j-31)]} logit=1")
+            lines.extend(f"GREEDY_TOKEN index={j} id={x}" for j,x in enumerate(ids))
+            sec=4 if b else 5
+            lines.extend([f"GREEDY_TOTAL prompt_tokens=32 generated={n} decode_steps={steps} prefill_seconds=2 "
+                          f"decode_seconds={sec} decode_tok_s={steps/sec} finish={'budget' if n==96 else 'eos'}",
+                          f"MOE_ORDERED_IDS={320*length}", f"IQPACK enabled={int(b)} experts={320*length if b else 0}",
+                          f"RESIDUAL_TIMING step_s=4 write_s=0 argmax_s=1 verified={0 if i else 80*length}",
+                          "CUDA_EXPERT_TOTAL "+" ".join(f"{k}={v}" for k,v in zip(keys,counts))+" end",
+                          f"FORWARD_RUN_END output={name}"])
+        (run/"forward.log").write_text("\n".join(lines))
+        return run
+
+    def test_budget_and_stops(self):
+        for n in (1,9,96):
+            run=self.make(n)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(len(summarize(run)[1]),n)
+            self.assertIn("first_token_eos" if n==1 else "gain_pct=25.00",out.getvalue())
+
+    def test_bad_feedback(self):
+        run=self.make(96)
+        log=run/"forward.log"
+        text=log.read_text()
+        for a,b in [("pos=32 id=40","pos=32 id=41"),("decode_steps=95","decode_steps=96"),
+                    ("argmax=41 ","argmax=49 "),("write_s=0","write_s=2"),("finish=budget","finish=eos")]:
+            log.write_text(text.replace(a,b,1))
+            with self.subTest(a=a), self.assertRaises(ValueError):
+                summarize(run)

@@ -884,17 +884,20 @@ int main(int argc,char** argv) {
 #if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
         if(moe_control)throw std::runtime_error("resident MoE requires CUDA GDN/expert build");
 #endif
+        const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
+        const bool decode=mode&&std::string(mode)=="DECODE";
+        if(decode&&(ids.size()!=32||greedy_tokens!=96))
+            throw std::runtime_error("DECODE requires 32 prompt IDs and 96 greedy tokens");
         const char* router_control=std::getenv("STRATA_Q4_PAIRED_ROUTER_OUTPUT");
-        if(router_control&&(!*router_control||expert_mib<=0||greedy_tokens||policy!="Q8"||paired||serial||copy||trunk_serial||
+        if(router_control&&(!*router_control||expert_mib<=0||(greedy_tokens&&!decode)||policy!="Q8"||paired||serial||copy||trunk_serial||
                          ephemeral||gdn_control||staging_control||head_control||hc_control||qsa_control||moe_control||
                          std::string(router_control)==argv[2]||std::ifstream(router_control,std::ios::binary).good()))
             throw std::runtime_error("parallel router comparison requires fresh fixed-token paired cache run");
 #if !defined(STRATA_Q4_CUDA_GDN_CHAIN) || !defined(STRATA_Q4_CUDA_EXPERT_CACHE)
         if(router_control)throw std::runtime_error("parallel router requires CUDA GDN/expert build");
 #endif
-        const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool shadow_mode=mode&&std::string(mode)=="SHADOW";
-        const bool iqpack=mode&&std::string(mode)=="IQPACK";
+        const bool iqpack=decode||(mode&&std::string(mode)=="IQPACK");
         const bool qsapack=iqpack||(mode&&std::string(mode)=="QSAPACK");
         const bool kpack_mode=qsapack||(mode&&std::string(mode)=="KPACK");
         const bool sharedplanes=kpack_mode||(mode&&std::string(mode)=="SHAREDPLANES");
@@ -919,7 +922,7 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK, DECODE or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
@@ -1018,8 +1021,11 @@ int main(int argc,char** argv) {
             if(mode)std::cout<<"RESIDUAL_MODE="<<(f.residual_mode==ResidualMode::Verify?"VERIFY":
                 f.residual_mode==ResidualMode::Native?"NATIVE":"GRAPH")<<std::endl;
             double step_time=0,write_time=0,argmax_time=0;
-            std::ofstream out(path,std::ios::binary|std::ios::trunc);
-            if(!out)throw std::runtime_error("cannot open logits file");
+            std::ofstream out;
+            if(!decode){
+                out.open(path,std::ios::binary|std::ios::trunc);
+                if(!out)throw std::runtime_error("cannot open logits file");
+            }else std::cout<<"DECODE_LOGITS_OUTPUT=OFF"<<std::endl;
             size_t evaluated=0;
             auto evaluate=[&](int32_t id){
                 const size_t i=evaluated++;
@@ -1027,13 +1033,15 @@ int main(int argc,char** argv) {
                 auto logits=f.step(id,i==0,dump);
                 if(greedy_tokens)for(float v:logits)if(!std::isfinite(v))throw std::runtime_error("nonfinite greedy logit");
                 const auto returned=mode?ForwardProfile::Clock::now():start;
-                out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
-                if(!out)throw std::runtime_error("cannot write logits");
+                if(!decode){
+                    out.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
+                    if(!out)throw std::runtime_error("cannot write logits");
+                }
                 const auto written=mode?ForwardProfile::Clock::now():start;
                 size_t best=std::max_element(logits.begin(),logits.end())-logits.begin();
                 if(mode){
                     step_time+=std::chrono::duration<double>(returned-start).count();
-                    write_time+=std::chrono::duration<double>(written-returned).count();
+                    if(!decode)write_time+=std::chrono::duration<double>(written-returned).count();
                     argmax_time+=std::chrono::duration<double>(ForwardProfile::Clock::now()-written).count();
                 }
                 std::cout<<"TOKEN pos="<<i<<" id="<<id<<" argmax="<<best<<" logit="<<logits[best]
@@ -1123,7 +1131,7 @@ int main(int argc,char** argv) {
                      <<" copied_tensors="<<wa.copied_tensors<<" copied_bytes="<<wa.copied_bytes<<std::endl;
 #endif
             dump.finish();
-            out.close();if(!out)throw std::runtime_error("logits close failed");
+            if(!decode){out.close();if(!out)throw std::runtime_error("logits close failed");}
             std::cout<<"FORWARD_RUN_END output="<<path<<std::endl;
         };
         // Recreate every recurrent, PLE and QSA state for each run. Shared

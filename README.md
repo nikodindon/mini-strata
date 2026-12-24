@@ -4,11 +4,11 @@
 
 **Qwen4-35B-A3B IQ2_M on a GTX 1650 SUPER 4 GB** is the sole active target. The reference system runs Linux with SM75, a Ryzen 5 1600 AF and 32 GiB of RAM.
 
-**Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe currently replays 128 fixed positions. Its throughput excludes output writing and token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
+**Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe supports both 128 fixed positions and short greedy generation with token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
 
-## Current experiment · V7.12
+## Current experiment · V7.13
 
-[Apply IQ2_S and IQ3_S signs four at a time](docs/QWEN4_IQPACK.md) with the optional `iqpack` mode. Both variants retain [V7.11 QSA projections](docs/QWEN4_QSAPACK.md).
+[Measure short greedy generation](docs/QWEN4_DECODE.md) with `decode`. Compare QSApack and [IQpack](docs/QWEN4_IQPACK.md) with 32 prompt tokens and up to 96 generated tokens.
 
 [Historical Ornith instructions](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.md) describe the previous model and server.
 

@@ -4,11 +4,11 @@
 
 **Qwen4-35B-A3B IQ2_M sur GTX 1650 SUPER 4 Go** devient la seule cible active. Machine de référence sous Linux avec SM75, Ryzen 5 1600 AF et 32 Gio de RAM.
 
-**Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA rejoue actuellement 128 positions imposées. Son débit exclut l’écriture des sorties et le choix du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
+**Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA propose un rejeu de 128 positions imposées et une génération libre courte avec sélection du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
 
-## Expérience en cours · V7.12
+## Expérience en cours · V7.13
 
-[Traiter les signes IQ2_S et IQ3_S par groupes de quatre](docs/QWEN4_IQPACK.md) avec le mode facultatif `iqpack`. Les deux variantes conservent les [projections QSA V7.11](docs/QWEN4_QSAPACK.md).
+[Mesurer la génération libre](docs/QWEN4_DECODE.md) avec le mode `decode`. Le bench compare QSApack et [IQpack](docs/QWEN4_IQPACK.md) sur 32 tokens de prompt et jusqu’à 96 tokens générés.
 
 [Ancien guide Ornith](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.fr.md) pour le modèle et le serveur précédents.
 
