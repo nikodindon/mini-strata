@@ -324,7 +324,8 @@ struct CudaExpertCache::Impl {
     // Non-owning pointer valid between route and the blocking finish read.
     float* hc_input=nullptr;
     float* activations() const {return hc_input?hc_input:input.p;}
-    bool early_shared=false;
+    bool early_shared=false,single_copy=false;
+    uint64_t upload_calls=0;
     uint64_t shared_calls=0,shared_before_wait=0;
     void run_shared(unsigned layer,float shared_clamp){
         using namespace expert_cuda_detail;
@@ -395,9 +396,18 @@ struct CudaExpertCache::Impl {
             auto* u=g+e.gate.bytes;
             auto* d=u+e.up.bytes;
             cudaStream_t stream=async?queue->stream:nullptr;
-            check(cudaMemcpyAsync(g,e.gate.data,e.gate.bytes,cudaMemcpyHostToDevice,stream));
-            check(cudaMemcpyAsync(u,e.up.data,e.up.bytes,cudaMemcpyHostToDevice,stream));
-            check(cudaMemcpyAsync(d,e.down.data,e.down.bytes,cudaMemcpyHostToDevice,stream));
+            if(single_copy){
+                if(e.gate.data+e.gate.bytes!=e.up.data||e.up.data+e.up.bytes!=e.down.data||
+                   plan.slots[j].bytes!=payload)
+                    throw std::logic_error("non-contiguous expert upload");
+                check(cudaMemcpyAsync(g,e.gate.data,payload,cudaMemcpyHostToDevice,stream));
+                ++upload_calls;
+            }else{
+                check(cudaMemcpyAsync(g,e.gate.data,e.gate.bytes,cudaMemcpyHostToDevice,stream));
+                check(cudaMemcpyAsync(u,e.up.data,e.up.bytes,cudaMemcpyHostToDevice,stream));
+                check(cudaMemcpyAsync(d,e.down.data,e.down.bytes,cudaMemcpyHostToDevice,stream));
+                upload_calls+=3;
+            }
             if(async){
                 check(cudaEventRecord(queue->ready[j],stream));
                 ++queue->async_copies;
@@ -532,6 +542,11 @@ void CudaExpertCache::enable_batch_cache(const std::array<size_t,40>& sizes,bool
     p->batch_cache=std::make_unique<BatchCacheIndex>(p->bytes,sizes,decay4);
     p->early_shared=early_shared;
 }
+void CudaExpertCache::enable_single_copy(){
+    if(!p->batch_cache||p->layers||!p->queue||!p->queue->grouped||!p->queue->grouped->packed_signs)
+        throw std::logic_error("single copy requires fresh IQPACK cache");
+    p->single_copy=true;
+}
 void CudaExpertCache::enable_iqpack(){
     if(!p->queue||!p->queue->grouped||p->layers||!p->batch_cache)
         throw std::logic_error("IQPACK requires fresh grouped cache");
@@ -640,6 +655,7 @@ void CudaExpertCache::report(size_t tokens)const{
         <<" serial_experts="<<a.queue->serial_copies<<std::endl;
     if(a.queue&&a.queue->grouped){
         const auto& group=*a.queue->grouped;
+        if(a.batch_cache)std::cout<<"EXPERT_UPLOAD single="<<int(a.single_copy)<<" calls="<<a.upload_calls<<std::endl;
         std::cout<<"IQPACK enabled="<<int(group.packed_signs)<<" experts="<<group.packed_experts<<std::endl;
         std::cout<<"GROUPED_STATS waves="<<group.waves<<" experts="<<group.experts
                  <<" routed_launches="<<3*group.waves+40*a.queue->fallback<<std::endl;

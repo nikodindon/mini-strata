@@ -1,11 +1,12 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace strata::qwen4 {
-// Only the PIN experiment uses this contiguous backing store. Addresses do
+// Pinned experiments use this contiguous backing store. Addresses do
 // not change between pageable and registered passes. No second payload copy.
 class ExpertArena {
     std::unique_ptr<unsigned char[]> owner;
@@ -34,6 +35,27 @@ public:
         used+=n;
         ++count;
         return p;
+    }
+    // Reserve all three banks together, then interleave them by expert ID.
+    // The returned pointers address the three matrices for expert zero.
+    struct Slice { unsigned char* data; size_t bytes,stride; };
+    std::array<Slice,3> interleave(const std::array<std::string,3>& names,
+                                   const std::array<size_t,3>& sizes,size_t experts){
+        size_t total=0;
+        for(auto n:sizes){
+            if(!experts||!n||n%experts||n>capacity-used-total)
+                throw std::runtime_error("invalid expert bank layout");
+            total+=n;
+        }
+        auto* start=base+used;
+        size_t offset=0;
+        std::array<Slice,3> result{};
+        for(size_t j=0;j<3;++j){
+            if(!take(names[j],sizes[j]))throw std::runtime_error("invalid expert bank name");
+            result[j]={start+offset,sizes[j]/experts,total/experts};
+            offset+=sizes[j]/experts;
+        }
+        return result;
     }
     void* checked(size_t expected) const {
         if(!base||used!=capacity||expected!=count)throw std::runtime_error("incomplete routed expert arena");

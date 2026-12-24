@@ -10,7 +10,7 @@ from qwen4_summarize_decode import FILES,summarize
 
 
 class DecodeTest(unittest.TestCase):
-    def make(self,n):
+    def make(self,n,single=False):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         run=Path(tmp.name)
@@ -36,9 +36,13 @@ class DecodeTest(unittest.TestCase):
                 lines.append(f"TOKEN pos={j} id={x} argmax={ids[max(0,j-31)]} logit=1")
             lines.extend(f"GREEDY_TOKEN index={j} id={x}" for j,x in enumerate(ids))
             sec=4 if b else 5
+            if single:
+                misses=counts[3]
+                lines.extend([f"EXPERT_UPLOAD single={int(b)} calls={misses if b else 3*misses}",
+                              f"OVERLAP_STATS independent={40*length} fallback=0 async_experts={misses} serial_experts=0"])
             lines.extend([f"GREEDY_TOTAL prompt_tokens=32 generated={n} decode_steps={steps} prefill_seconds=2 "
                           f"decode_seconds={sec} decode_tok_s={steps/sec} finish={'budget' if n==96 else 'eos'}",
-                          f"MOE_ORDERED_IDS={320*length}", f"IQPACK enabled={int(b)} experts={320*length if b else 0}",
+                          f"MOE_ORDERED_IDS={320*length}", f"IQPACK enabled={int(b or single)} experts={320*length if b or single else 0}",
                           f"RESIDUAL_TIMING step_s=4 write_s=0 argmax_s=1 verified={0 if i else 80*length}",
                           "CUDA_EXPERT_TOTAL "+" ".join(f"{k}={v}" for k,v in zip(keys,counts))+" end",
                           f"FORWARD_RUN_END output={name}"])
@@ -51,6 +55,18 @@ class DecodeTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(len(summarize(run)[1]),n)
             self.assertIn("first_token_eos" if n==1 else "gain_pct=25.00",out.getvalue())
+
+    def test_single_copy(self):
+        run=self.make(96,True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            summarize(run,True)
+        self.assertIn("SINGLECOPY_ABBA",out.getvalue())
+        log=run/"forward.log"
+        text=log.read_text()
+        for a,b in [("single=1","single=0"),("calls=","calls=9"),("fallback=0","fallback=1")]:
+            log.write_text(text.replace(a,b,1))
+            with self.assertRaises(ValueError):
+                summarize(run,True)
 
     def test_bad_feedback(self):
         run=self.make(96)

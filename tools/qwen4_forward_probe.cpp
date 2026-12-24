@@ -84,6 +84,7 @@ struct Stored {
     std::unique_ptr<uint8_t[]> owner;
     uint8_t* data;
     size_t bytes;
+    size_t expert_stride=0;
 };
 class Resident {
     ExpertArena arena;
@@ -91,7 +92,7 @@ class Resident {
     std::map<std::string,Vec> hc_f32;
 public:
     void* routed() const { return arena.checked(120); }
-    explicit Resident(const GgufFile& g,bool precise_hc=false,bool pin=false):arena(0) {
+    explicit Resident(const GgufFile& g,bool precise_hc=false,bool pin=false,bool single=false):arena(0) {
         std::vector<const TensorInfo*> order;
         uint64_t total=0;
         for(auto& t:g.tensors()) {
@@ -122,6 +123,22 @@ public:
         while(std::getline(mem,line))if(line.rfind("MemAvailable:",0)==0)available=std::stoull(line.substr(13))*1024;
         if(!available||available<total+extra+(uint64_t(1)<<30))throw std::runtime_error("not enough available RAM for resident trunk, HC expansion and 1 GiB margin");
         if(pin)arena=ExpertArena(routed_bytes);
+        std::map<std::string,ExpertArena::Slice> slices;
+        if(single){
+            for(size_t i=0;i<L;++i){
+                const auto p="blk."+std::to_string(i)+".ffn_";
+                const std::array<std::string,3> names={p+"gate_exps.weight",p+"up_exps.weight",p+"down_exps.weight"};
+                std::array<size_t,3> sizes{};
+                for(size_t j=0;j<3;++j){
+                    auto* t=g.find(names[j]);
+                    if(!t||t->shape.size()!=3||t->shape.back()!=E)throw std::runtime_error("missing expert bank");
+                    sizes[j]=tensor_payload_bytes(*t);
+                }
+                auto views=arena.interleave(names,sizes,E);
+                for(size_t j=0;j<3;++j)slices.emplace(names[j],views[j]);
+            }
+            arena.checked(120);
+        }
         std::sort(order.begin(),order.end(),[](auto* a,auto* b){return a->offset<b->offset;});
         std::ifstream file(g.path(),std::ios::binary);
         if(!file)throw std::runtime_error("cannot open model");
@@ -130,12 +147,16 @@ public:
         for(auto* t:order) {
             size_t n=tensor_payload_bytes(*t);
             // No zero-fill of the entire table before reading.
-            Stored s{*t,nullptr,arena.take(t->name,n),n};
+            auto it=slices.find(t->name);
+            const auto* slice=it==slices.end()?nullptr:&it->second;
+            Stored s{*t,nullptr,slice?slice->data:arena.take(t->name,n),n,slice?slice->stride:0};
+            if(slice&&slice->bytes*E!=n)throw std::runtime_error("expert extent mismatch");
             if(!s.data){s.owner.reset(new uint8_t[n]);s.data=s.owner.get();}
             file.seekg(g.data_start()+t->offset);
             for(size_t off=0;off<n;) {
-                size_t step=std::min(n-off,size_t(8)<<20);
-                if(!file.read(reinterpret_cast<char*>(s.data+off),step))throw std::runtime_error("short read "+t->name);
+                size_t step=slice?slice->bytes:std::min(n-off,size_t(8)<<20);
+                size_t dest=slice?(off/step)*slice->stride:off;
+                if(!file.read(reinterpret_cast<char*>(s.data+dest),step))throw std::runtime_error("short read "+t->name);
                 off+=step;done+=step;
                 if(done>=next){std::cout<<"LOAD_MIB="<<(done>>20)<<std::endl;next=done+(1ull<<30);}
             }
@@ -180,7 +201,7 @@ public:
     DenseProjection expert(const std::string& k,size_t in,size_t out,size_t id)const {
         auto& t=get(k,{in,out,E});size_t bytes=dense_row_bytes(t.info.type,in)*out;
         if(id>=E||t.bytes!=bytes*E)throw std::runtime_error("invalid bank "+k);
-        return {t.info.type,t.data+id*bytes,bytes,in,out};
+        return {t.info.type,t.data+id*(t.expert_stride?t.expert_stride:bytes),bytes,in,out};
     }
 };
 static HcMix mix(const Resident& w,const std::string& p,const Vec& x,float eps,bool inject) {
@@ -885,7 +906,8 @@ int main(int argc,char** argv) {
         if(moe_control)throw std::runtime_error("resident MoE requires CUDA GDN/expert build");
 #endif
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
-        const bool decode=mode&&std::string(mode)=="DECODE";
+        const bool single=mode&&std::string(mode)=="SINGLECOPY";
+        const bool decode=single||(mode&&std::string(mode)=="DECODE");
         if(decode&&(ids.size()!=32||greedy_tokens!=96))
             throw std::runtime_error("DECODE requires 32 prompt IDs and 96 greedy tokens");
         const char* router_control=std::getenv("STRATA_Q4_PAIRED_ROUTER_OUTPUT");
@@ -922,13 +944,13 @@ int main(int argc,char** argv) {
         (void)workers;
         const bool ab=breakdown||(mode&&std::string(mode)=="ABBA");
         std::vector<unsigned> reference_routes;
-        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK, DECODE or SHADOW");
+        if(mode&&!ab&&std::string(mode)!="NATIVE")throw std::runtime_error("expected STRATA_Q4_RESIDUAL=NATIVE, ABBA, MOE, PIN, OVERLAP, GROUPED, BATCH, SHARED, DIRECT, DECAY, PLANES, HCPLANES, SHAREDPLANES, KPACK, QSAPACK, IQPACK, DECODE, SINGLECOPY or SHADOW");
         if(ab&&!router_control)throw std::runtime_error("ABBA requires a paired router output");
 #ifndef STRATA_Q4_LLAMA_HC_GRAPH
         if(ab)throw std::runtime_error("ABBA requires the GGML HC reference");
 #endif
         std::cout<<"HC_PRECISION="<<policy<<std::endl;
-        Resident r(g,policy=="BOTH_F32",pin_mode);
+        Resident r(g,policy=="BOTH_F32",pin_mode,single);
         std::array<size_t,L> payloads{};
         if(grouped&&(batch||std::getenv("STRATA_Q4_EXPORT_ROUTES"))){
             for(size_t layer=0;layer<L;++layer){
@@ -1000,7 +1022,8 @@ int main(int argc,char** argv) {
                                 std::cout<<"SHARED_PLANES matrices="<<((kpack_mode||timed)?120:0)<<" setup_ms="<<((kpack_mode||timed)?ms:0)<<std::endl;
                                 f.packed_gdn=kpack_mode&&(qsapack||timed);
                                 f.packed_qsa=qsapack&&(iqpack||timed);
-                                if(iqpack&&timed)f.gpu_experts->enable_iqpack();
+                                if(iqpack&&(single||timed))f.gpu_experts->enable_iqpack();
+                                if(single&&timed)f.gpu_experts->enable_single_copy();
                             }
                         }
                     }

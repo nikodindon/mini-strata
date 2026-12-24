@@ -21,7 +21,7 @@ def one(log, pattern):
     return matches[0]
 
 
-def check_pass(run, log, index, prompt, stops):
+def check_pass(run, log, index, prompt, stops, single=False):
     name = FILES[index]
     path = one(log, r"output=(.+) force_cpu=0")
     require(Path(path).name == name and not (run/name).exists(), "unexpected logits file or pass")
@@ -50,19 +50,19 @@ def check_pass(run, log, index, prompt, stops):
     require([int(x) for _,_,x in tokens[31:]]==ids, "wrong argmax")
     positions = 32+steps
     one(log, f"MOE_ORDERED_IDS={320*positions}")
-    active = index in (2,3)
+    active = single or index in (2,3)
     one(log, f"IQPACK enabled={int(active)} experts={320*positions if active else 0}")
     one(log, rf"RESIDUAL_TIMING .* write_s=0 .* verified={80*positions if index==0 else 0}")
     return ids, elapsed, prefill, total[5]
 
 
-def summarize(run):
+def summarize(run, single=False):
     text = (run/"forward.log").read_text()
     stops = set(map(int,one(text,r"GREEDY_BUDGET=96 prompt_tokens=32 stop_ids=((?:\d+,)+)").rstrip(",").split(",")))
     prompt = list(map(int,(run/"tokens.ids").read_text().split()))
     logs = text.split("FORWARD_RUN_BEGIN ")[1:]
     require(len(prompt)==32 and len(logs)==5, "expected 32 prompt IDs and five passes")
-    passes = [check_pass(run,log,i,prompt,stops) for i,log in enumerate(logs)]
+    passes = [check_pass(run,log,i,prompt,stops,single) for i,log in enumerate(logs)]
     ids,_,_,finish = passes[0]
     require(all(p[0]==ids for p in passes), "greedy continuation differs")
     steps = len(ids)-1
@@ -70,6 +70,13 @@ def summarize(run):
     budget = int(one(logs[0],r"CUDA_EXPERT_TOTAL budget_mib=(\d+) .*"))
     stats = batch_replay(rows,sizes,budget*MIB,32 if steps else 0,decay=True)
     verify(run/"forward.log",stats)
+    if single:
+        misses=stats["full"]["misses"]
+        for i,log in enumerate(logs):
+            active = i in (2,3)
+            one(log,f"EXPERT_UPLOAD single={int(active)} calls={misses if active else 3*misses}")
+            one(log,f"OVERLAP_STATS independent={(32+steps)*40} fallback=0 async_experts={misses} serial_experts=0")
+        print(f"SINGLECOPY_CHECK misses={misses} calls_a={3*misses} calls_b={misses} upload_bytes={stats['full']['upload_bytes']}")
     print(f"DECODE_CHECK prompt=32 generated={len(ids)} steps={steps} finish={finish} "
           "ids_equal=5/5 routes_equal=5/5 cache_replay=PASS")
     if not steps:
@@ -80,14 +87,19 @@ def summarize(run):
     for label,(_,elapsed,prefill,_) in zip(("A1","B1","B2","A2"),passes[1:]):
         print(f"DECODE_PASS {label} tok_s={steps/elapsed:.4f} prefill_s={prefill:.5f}")
     a,b = (mean(passes[i][1] for i in arm) for arm in ((1,4),(2,3)))
-    print(f"DECODE_ABBA qsapack_tok_s={steps/a:.4f} iqpack_tok_s={steps/b:.4f} gain_pct={(a/b-1)*100:.2f}")
+    if single:
+        print(f"SINGLECOPY_ABBA triple_tok_s={steps/a:.4f} single_tok_s={steps/b:.4f} "
+              f"gain_pct={(a/b-1)*100:.2f} saved_ms_tok={(a-b)*1000/steps:.5f} "
+              f"decode_calls_saved={2*tail['misses']}")
+    else:
+        print(f"DECODE_ABBA qsapack_tok_s={steps/a:.4f} iqpack_tok_s={steps/b:.4f} gain_pct={(a/b-1)*100:.2f}")
     return prompt,ids
 
 
 if __name__=="__main__":
     from strata_tokenizer import Tokenizer
     folder = Path(sys.argv[1])
-    prompt,ids = summarize(folder)
+    prompt,ids = summarize(folder,sys.argv[3:]==["singlecopy"])
     tokenizer = Tokenizer.from_gguf(sys.argv[2])
     (folder/"prompt.txt").write_text(tokenizer.decode(prompt), encoding="utf-8")
     (folder/"continuation.txt").write_text(tokenizer.decode(ids), encoding="utf-8")

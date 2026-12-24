@@ -6,9 +6,9 @@
 
 **Objectif de 1 048 576 tokens.** Chaque palier de 128K, 256K puis 512K devra réussir des tests de recherche, de code et de poursuite de génération. La sonde CUDA propose un rejeu de 128 positions imposées et une génération libre courte avec sélection du token suivant. QSA longue, KV hybride Turbo3 et serveur Qwen4 restent à développer.
 
-## Expérience en cours · V7.13
+## Expérience en cours · V7.14
 
-[Mesurer la génération libre](docs/QWEN4_DECODE.md) avec le mode `decode`. Le bench compare QSApack et [IQpack](docs/QWEN4_IQPACK.md) sur 32 tokens de prompt et jusqu’à 96 tokens générés.
+[Tester une copie PCIe par expert absent](docs/QWEN4_SINGLECOPY.md) avec le mode `singlecopy`. Les deux variantes utilisent IQpack en [génération libre](docs/QWEN4_DECODE.md).
 
 [Ancien guide Ornith](https://github.com/nikodindon/mini-strata/blob/733c9f778ec3fdac282e1b6aeb5d2e08b273ee4b/README.fr.md) pour le modèle et le serveur précédents.
 
