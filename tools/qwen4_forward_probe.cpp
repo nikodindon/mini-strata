@@ -376,6 +376,9 @@ struct Forward {
     bool gpu_state_only=false,gpu_projections_only=false;
     std::unique_ptr<CudaHeadProjection> gpu_head;
     std::unique_ptr<CudaHcBank> gpu_hc;
+    bool register_gdn=false;
+    size_t register_calls=0;
+    std::unique_ptr<GdnCheck> gdn_check;
     bool direct=false,packed_gdn=false,packed_qsa=false;
     QsaPackStats qsa_stats{};
     std::array<unsigned,3> packed_calls{};
@@ -580,7 +583,8 @@ struct Forward {
                 out=proj("ssm_out.weight",G::V,N,gated);
                 dump.put(pos,"linear_attn_out"+suffix,out);
             } else if(gpu_gdn[i]&&!gpu_projections_only){
-                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled(),link.data(),packed_gdn?&packed_calls:nullptr);
+                auto r=gpu_gdn[i]->step(att.mixed,dump.enabled(),link.data(),packed_gdn?&packed_calls:nullptr,register_gdn,gdn_check.get());
+                if(register_gdn)++register_calls;
                 if(direct)link.finish(2*i,r.output,att.inject);
                 dump.put(pos,"linear_attn_qkvz"+suffix,r.qkvz);
                 dump.put(pos,"beta_alpha"+suffix,r.ba);
@@ -909,7 +913,8 @@ int main(int argc,char** argv) {
         const char* mode=std::getenv("STRATA_Q4_RESIDUAL");
         const bool sweep=mode&&std::string(mode)=="SWEEP";
         const bool wave3=mode&&std::string(mode)=="WAVE3";
-        const bool top1=mode&&std::string(mode)=="TOP1";
+        const bool gdnreg=mode&&std::string(mode)=="GDNREG";
+        const bool top1=gdnreg||(mode&&std::string(mode)=="TOP1");
         const bool single=top1||wave3||sweep||(mode&&std::string(mode)=="SINGLECOPY");
         const bool decode=single||(mode&&std::string(mode)=="DECODE");
         if(decode&&(ids.size()!=32||greedy_tokens!=96))
@@ -1055,7 +1060,13 @@ int main(int argc,char** argv) {
                 if(!out)throw std::runtime_error("cannot open logits file");
             }else std::cout<<"DECODE_LOGITS_OUTPUT=OFF"<<std::endl;
             const bool verify_top=top1&&residual==ResidualMode::Verify;
-            const bool compact=top1&&(timed||verify_top);
+            const bool compact=top1&&(gdnreg||timed||verify_top);
+#ifdef STRATA_Q4_CUDA_GDN_CHAIN
+            if(gdnreg){
+                f.register_gdn=timed||verify_top;
+                if(verify_top)f.gdn_check=std::make_unique<GdnCheck>();
+            }
+#endif
             size_t evaluated=0;
             auto evaluate=[&](int32_t id){
                 const size_t i=evaluated++;
@@ -1152,6 +1163,7 @@ int main(int argc,char** argv) {
                 }
             }
             if(f.gpu_experts)f.gpu_experts->report(evaluated);
+            if(gdnreg)std::cout<<"GDN_REG calls="<<f.register_calls<<" checked="<<(f.gdn_check?f.register_calls:0)<<std::endl;
             if(top1)std::cout<<"HEAD_TOP1 compact="<<int(compact)<<" verified="<<(verify_top?evaluated:0)<<std::endl;
             if(sweep){
                 // Query after inference, before the resident allocations are freed.

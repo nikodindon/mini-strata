@@ -15,6 +15,14 @@ struct CudaGdnMatrixView {
 struct CudaGdnResult {
     std::vector<float> qkvz, ba, gated, output;
 };
+class GdnCheck {
+    struct Impl;
+    std::unique_ptr<Impl> p;
+public:
+    GdnCheck();
+    ~GdnCheck();
+    void compare(float* state,const float* input,const float* norm,float eps,float* out);
+};
 class CudaGdnLayer {
     struct Impl;
     std::unique_ptr<Impl> p;
@@ -25,7 +33,7 @@ public:
     CudaGdnLayer(const CudaGdnLayer&)=delete;
     CudaGdnLayer& operator=(const CudaGdnLayer&)=delete;
     CudaGdnResult step(const std::vector<float>& input, bool trace, float* hc=nullptr,
-                       std::array<unsigned,3>* packed_calls=nullptr);
+                       std::array<unsigned,3>* packed_calls=nullptr,bool keep=false,GdnCheck* audit=nullptr);
     // Separate CUDA projections with CPU state between them.
     CudaGdnResult project_input(const std::vector<float>& input);
     std::vector<float> project_output(const std::vector<float>& gated);

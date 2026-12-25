@@ -6,7 +6,9 @@
 
 **Goal — 1,048,576 tokens.** We will test retrieval, code tasks and continued generation at 128K, 256K and 512K before attempting 1M. The CUDA probe supports both 128 fixed positions and short greedy generation with token selection. Long-context QSA, hybrid Turbo3 KV and a Qwen4 server are future work.
 
-## Current experiment · V7.17
+## Current experiment · V7.18
+
+[Keep the GDN column in registers](docs/QWEN4_GDNREG.md) with `gdnreg` and GPU top-1.
 
 [Select the next token on GPU](docs/QWEN4_TOP1.md) with `top1`, a fixed cache and paired misses.
 

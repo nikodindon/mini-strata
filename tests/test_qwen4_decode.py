@@ -10,7 +10,8 @@ from qwen4_summarize_decode import FILES,summarize
 
 
 class DecodeTest(unittest.TestCase):
-    def make(self,n,single=False,free=None,wave3=False,top1=False):
+    def make(self,n,single=False,free=None,wave3=False,top1=False,gdnreg=False):
+        top1=top1 or gdnreg
         single=single or wave3 or top1 or free is not None
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -47,7 +48,9 @@ class DecodeTest(unittest.TestCase):
                               f"GROUPED_STATS waves={waves} experts={320*length} routed_launches={3*waves}",
                               f"SHARED_SCHEDULE calls={40*length} before_wait={stats['miss_groups']}"])
             if top1:
-                lines.append(f"HEAD_TOP1 compact={int(i in (0,2,3))} verified={length if i==0 else 0}")
+                lines.append(f"HEAD_TOP1 compact={int(gdnreg or i in (0,2,3))} verified={length if i==0 else 0}")
+            if gdnreg:
+                lines.append(f"GDN_REG calls={30*length if not i or b else 0} checked={0 if i else 30*length}")
             if wave3 or top1:
                 width=3 if wave3 and b else 2
                 stats=batch_replay(rows,sizes,1024*MIB,0,decay=True,width=width)
@@ -128,6 +131,22 @@ class DecodeTest(unittest.TestCase):
                 log.write_text(text.replace(a,b,1))
                 with self.assertRaises(ValueError):
                     summarize(run,top1=True)
+
+    def test_gdnreg(self):
+        for n in (1,96):
+            run=self.make(n,gdnreg=True)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                summarize(run,gdnreg=True)
+            self.assertIn("GDNREG_CHECK",out.getvalue())
+            if n==96:
+                self.assertIn("GDNREG_ABBA",out.getvalue())
+            log=run/"forward.log"
+            text=log.read_text()
+            for a,b in [("compact=1","compact=0"),("GDN_REG calls=0","GDN_REG calls=1"),
+                        (" checked="," checked=9"),("logit=1","logit=2")]:
+                log.write_text(text.replace(a,b,1))
+                with self.assertRaises(ValueError):
+                    summarize(run,gdnreg=True)
 
     def test_bad_feedback(self):
         run=self.make(96)

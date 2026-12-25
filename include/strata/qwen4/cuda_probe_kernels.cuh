@@ -65,6 +65,7 @@ __global__ void gdn_prepare_heads(float* packed,const float* projected,
 // State layout on device: [head][key][value], transposed vs CPU [head][value][key].
 // One CTA per value head, each lane owns one value coordinate; accesses across
 // lanes are coalesced. Double sums are intentional correctness-first baselines.
+template<bool Keep=false>
 __global__ void gdn_step(float* state,const float* in,const float* norm,float eps,float* out) {
     constexpr int D=W::D,HK=W::HK,HV=W::HV,Q=W::Q,V=W::V;
     const int h=blockIdx.x,j=threadIdx.x;
@@ -76,18 +77,38 @@ __global__ void gdn_step(float* state,const float* in,const float* norm,float ep
     const float* z=gate+HV;
     const float decay=expf(gate[h]);
     double pred=0;
-    for(int i=0;i<D;++i){
-        float& m=state[(h*D+i)*D+j];
-        m=__fmul_rn(m,decay);
-        pred+=double(m)*double(k[i]);
+    // A lane owns its column until the final store. Keep the rounded
+    // products live without changing the order of either FP64 sum.
+    float column[Keep?D:1];
+    if constexpr(Keep){
+        #pragma unroll
+        for(int i=0;i<D;++i){
+            column[i]=__fmul_rn(state[(h*D+i)*D+j],decay);
+            pred+=double(column[i])*double(k[i]);
+        }
+    }else{
+        for(int i=0;i<D;++i){
+            float& m=state[(h*D+i)*D+j];
+            m=__fmul_rn(m,decay);
+            pred+=double(m)*double(k[i]);
+        }
     }
     const int p=h*D+j;
     const float delta=__fmul_rn(__fsub_rn(v[p],float(pred)),beta[h]);
     double sum=0;
-    for(int i=0;i<D;++i){
-        float& m=state[(h*D+i)*D+j];
-        m=__fadd_rn(m,__fmul_rn(delta,k[i]));
-        sum+=double(m)*double(q[i]);
+    if constexpr(Keep){
+        #pragma unroll
+        for(int i=0;i<D;++i){
+            float& m=state[(h*D+i)*D+j];
+            m=__fadd_rn(column[i],__fmul_rn(delta,k[i]));
+            sum+=double(m)*double(q[i]);
+        }
+    }else{
+        for(int i=0;i<D;++i){
+            float& m=state[(h*D+i)*D+j];
+            m=__fadd_rn(m,__fmul_rn(delta,k[i]));
+            sum+=double(m)*double(q[i]);
+        }
     }
     const float y=float(sum)/sqrtf(float(D));
     out[p]=y;

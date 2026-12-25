@@ -68,6 +68,32 @@ std::vector<float> read(const float* p,size_t n){
     return v;
 }
 }
+// Shared by all layers of the verification pass only.
+struct GdnCheck::Impl {
+    Device<float> before{S},output{OUT};
+    Device<int> mismatch{1};
+};
+GdnCheck::GdnCheck():p(std::make_unique<Impl>()){}
+GdnCheck::~GdnCheck()=default;
+__global__ void check_recurrence(const float* a,const float* b,const float* x,const float* y,int* mismatch){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if((i<S&&__float_as_uint(a[i])!=__float_as_uint(b[i]))||
+       (i<OUT&&__float_as_uint(x[i])!=__float_as_uint(y[i])))atomicExch(mismatch,1);
+}
+void GdnCheck::compare(float* state,const float* input,const float* norm,float eps,float* out){
+    check(cudaMemcpyAsync(p->before.p,state,S*sizeof(float),cudaMemcpyDeviceToDevice,0));
+    check(cudaMemsetAsync(p->mismatch.p,0,sizeof(int),0));
+    gdn_step<false><<<W::HV,W::D>>>(p->before.p,input,norm,eps,p->output.p);
+    check(cudaGetLastError());
+    gdn_step<true><<<W::HV,W::D>>>(state,input,norm,eps,out);
+    check(cudaGetLastError());
+    static_assert(S>=OUT);
+    check_recurrence<<<(S+255)/256,256>>>(state,p->before.p,out,p->output.p,p->mismatch.p);
+    check(cudaGetLastError());
+    int mismatch=0;
+    check(cudaMemcpy(&mismatch,p->mismatch.p,sizeof(int),cudaMemcpyDeviceToHost));
+    if(mismatch)throw std::runtime_error("GDN state or output differs bitwise");
+}
 struct CudaGdnLayer::Impl {
     std::unique_ptr<Matrix> qkvz,ba,out;
     float eps;
@@ -92,20 +118,25 @@ struct CudaGdnLayer::Impl {
             check(cudaMemset(history.p,0,H*sizeof(float)));
         }
     }
-    void run_state(){
+    void run_state(bool keep=false,GdnCheck* audit=nullptr){
         if(projections_only)throw std::runtime_error("GPU state disabled in projections-only mode");
         gdn_prepare_conv<<<(W::C+255)/256,256>>>(history.p,projected.p,conv.p,packed.p);
         check(cudaGetLastError());
         gdn_prepare_heads<<<2*W::HK,W::D>>>(packed.p,projected.p,dt.p,aa.p,eps);
         check(cudaGetLastError());
-        gdn_step<<<W::HV,W::D>>>(state.p,packed.p,norm.p,eps,recurrent.p);
+        if(audit){
+            audit->compare(state.p,packed.p,norm.p,eps,recurrent.p);
+            return;
+        }
+        if(keep)gdn_step<true><<<W::HV,W::D>>>(state.p,packed.p,norm.p,eps,recurrent.p);
+        else gdn_step<false><<<W::HV,W::D>>>(state.p,packed.p,norm.p,eps,recurrent.p);
         check(cudaGetLastError());
     }
 };
 CudaGdnLayer::CudaGdnLayer(const W& w,CudaGdnMatrixView q,CudaGdnMatrixView b,CudaGdnMatrixView o,bool state_only,bool projections_only)
     :p(std::make_unique<Impl>(w,q,b,o,state_only,projections_only)){}
 CudaGdnLayer::~CudaGdnLayer()=default;
-CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace,float* hc,std::array<unsigned,3>* calls){
+CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace,float* hc,std::array<unsigned,3>* calls,bool keep,GdnCheck* audit){
     if(hc?(!x.empty()||trace):x.size()!=N)throw std::runtime_error("invalid GPU GDN input");
     auto& d=*p;
     if(d.projections_only||!d.qkvz||!d.ba||!d.out)throw std::runtime_error("full GPU GDN invoked in split mode");
@@ -114,7 +145,7 @@ CudaGdnResult CudaGdnLayer::step(const std::vector<float>& x,bool trace,float* h
     float* output=hc?hc:d.dy.p;
     d.qkvz->run(input,d.scratch.p,d.projected.p,calls);
     d.ba->run(input,d.scratch.p,d.projected.p+W::C+W::V);
-    d.run_state();
+    d.run_state(keep,audit);
     d.out->run(d.recurrent.p+W::V,d.scratch.p,output,calls);
     CudaGdnResult r;
     r.output=read(output,hc?N+4:N);
